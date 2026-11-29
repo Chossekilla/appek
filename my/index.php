@@ -76,7 +76,8 @@ function e(?string $s): string { return htmlspecialchars((string) $s, ENT_QUOTES
 function kc($n): string { return number_format((float) $n, 0, ',', ' ') . ' Kč'; }
 function d($s): string { return $s ? date('j. n. Y', strtotime((string) $s)) : '—'; }
 function mes(int $m): string { return $m . ' ' . ($m === 1 ? 'měsíc' : ($m < 5 ? 'měsíce' : 'měsíců')); }
-function dni(int $n): string { return $n === 1 ? 'den' : ($n < 5 ? 'dny' : 'dní'); }
+function dni(int $n): string { return $n === 1 ? 'den' : (($n >= 2 && $n <= 4) ? 'dny' : 'dní'); }   // v3.0.650 — 0 dní (ne „0 dny")
+function zbyva(int $n): string { return ($n >= 2 && $n <= 4) ? 'zbývají' : 'zbývá'; }               // v3.0.650 — „3 dny zbývají"
 /** +N měsíců stejně jako MySQL DATE_ADD (31. 10. + 1 měs. = 30. 11., ne PHP přetečení na 1. 12.). */
 function add_months(int $ts, int $m): int {
     $y = (int) date('Y', $ts); $mo = (int) date('n', $ts) + $m; $dd = (int) date('j', $ts);
@@ -127,6 +128,59 @@ function my_renew_price(PDO $pdo, array $lic, int $months): float {
 /** Nabídka období prodloužení pro licenci. */
 function my_renew_periods(array $lic): array {
     return !empty($lic['rental']) ? [1, 3, 6, 12] : [12];
+}
+
+/**
+ * 🔒 v3.0.650 — jde licenci prodloužit? Jen když má DATUM platnosti a není odvolaná.
+ *   Koupená licence bez data platí navždy → není co prodlužovat (zaplacené prodloužení by jí
+ *   naopak datum VRÁTILO). Kontroluje se na serveru (?renew, renew_order, pay_card), ne jen tlačítkem.
+ */
+function my_can_renew(array $lic): bool {
+    $s = my_status($lic);
+    return $s['key'] !== 'revoked' && $s['vu'] !== null;
+}
+
+/** Proč prodloužit nejde (pro my_fail). */
+function my_no_renew_msg(array $lic): string {
+    return my_status($lic)['key'] === 'revoked'
+        ? 'Tuto licenci nelze prodloužit — je odvolaná. Napište nám na <a href="mailto:info@appek.cz">info@appek.cz</a>.'
+        : 'Licence platí napořád — není co prodlužovat.';
+}
+
+/**
+ * 🔒 v3.0.650 — nezaplacené prodloužení, které NEMÁ smysl platit → důvod, jinak null:
+ *   'perpetual' (licence platí navždy) | 'revoked' (odvolaná) | 'missing' (licence neexistuje).
+ *   Stejné pořadí jako vendor_renewal_skip_reason. Takové se nenabízí k platbě (banner, Platby, detail, karta).
+ */
+function my_renewal_unneeded(PDO $pdo, array $o): ?string {
+    $rid = (int) ($o['renew_license_id'] ?? 0);
+    if ($rid <= 0 || ($o['payment_status'] ?? '') !== 'pending') return null;
+    static $cache = [];
+    if (!array_key_exists($rid, $cache)) {
+        try {
+            $st = $pdo->prepare("SELECT status, rental, expires_at FROM vendor_licenses WHERE id = :id");
+            $st->execute(['id' => $rid]);
+            $cache[$rid] = $st->fetch() ?: null;
+        } catch (Throwable $e) { return null; }
+    }
+    if ($cache[$rid] === null) return 'missing';
+    $s = my_status($cache[$rid]);
+    if ($s['key'] === 'revoked') return 'revoked';
+    return $s['vu'] === null ? 'perpetual' : null;
+}
+
+/** Proč objednávku prodloužení není potřeba / nejde zaplatit (text pro zákazníka). */
+function my_unneeded_msg(string $why): string {
+    return match ($why) {
+        'perpetual' => 'Licence už platí napořád — tuto objednávku prodloužení není potřeba platit.',
+        'revoked'   => 'Licence je odvolaná — tuto objednávku prodloužení nelze zaplatit. Napište nám na <a href="mailto:info@appek.cz">info@appek.cz</a>.',
+        default     => 'Licence k této objednávce už neexistuje — objednávku nelze zaplatit. Napište nám na <a href="mailto:info@appek.cz">info@appek.cz</a>.',
+    };
+}
+
+/** Štítek objednávky, kterou není potřeba / nejde platit. */
+function my_unneeded_pill(string $why): string {
+    return $why === 'perpetual' ? '<span class="pill mute">Není potřeba</span>' : '<span class="pill mute">Nelze zaplatit</span>';
 }
 
 /** Najdi licence patřící e-mailu (přímý customer_email nebo přes admin login instalace). */
@@ -199,6 +253,8 @@ function my_order_pill(array $o): string {
         'paid'      => '<span class="pill ok">Zaplaceno</span>',
         'pending'   => '<span class="pill warn">Čeká na platbu</span>',
         'cancelled' => '<span class="pill mute">Zrušeno</span>',
+        'refunded'  => '<span class="pill mute">Vráceno</span>',            // v3.0.650 — dřív holé „refunded"
+        'failed'    => '<span class="pill bad">Neúspěšná platba</span>',
         default     => '<span class="pill mute">' . e($s) . '</span>',
     };
 }
@@ -481,6 +537,7 @@ if ($email && $_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') 
     if (!csrf_ok()) my_fail('Platnost formuláře vypršela, načtěte stránku znovu.');
     $lic = my_license_of($pdo, $email, (int) ($_POST['license_id'] ?? 0));
     if (!$lic) my_fail('Licence nenalezena.');
+    if (!my_can_renew($lic)) my_fail(my_no_renew_msg($lic));   // 🔒 v3.0.650 — i ze staré záložky / záložky
     $months = (int) ($_POST['months'] ?? 0);
     if (!in_array($months, my_renew_periods($lic), true)) my_fail('Neplatné období.');
     $method = ($_POST['method'] ?? 'card') === 'bank' ? 'bank' : 'card';
@@ -513,6 +570,8 @@ if ($email && $_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') 
     if (!csrf_ok()) my_fail('Platnost formuláře vypršela, načtěte stránku znovu.');
     $o = my_order_of($pdo, $email, (string) ($_POST['order_no'] ?? ''));
     if (!$o || ($o['payment_status'] ?? '') !== 'pending') my_fail('Objednávka nenalezena nebo už je zaplacená.');
+    // 🔒 v3.0.650 — prodloužení licence, která mezitím platí navždy, se neplatí
+    if ($why = my_renewal_unneeded($pdo, $o)) my_fail(my_unneeded_msg($why));
     my_pay_card($pdo, $o);
 }
 
@@ -524,7 +583,9 @@ if ($email && isset($_GET['order'])) {
     $acc  = trim((string) ($bank['business_bank_account'] ?? ''));
     $iban = preg_replace('/\s+/', '', (string) ($bank['business_bank_iban'] ?? ''));
     $vs   = my_vs($o);
-    $pending = ($o['payment_status'] ?? '') === 'pending';
+    // 🔒 v3.0.650 — prodloužení licence, která platí navždy / je odvolaná / neexistuje → nenabízet platbu
+    $unneeded = my_renewal_unneeded($pdo, $o);   // důvod nebo null
+    $pending = ($o['payment_status'] ?? '') === 'pending' && !$unneeded;
     $spd = '';
     if ($pending && $iban !== '') {
         $msg = preg_replace('/[*]/', '', iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', 'APPEK ' . $o['order_no']) ?: $o['order_no']);
@@ -536,7 +597,10 @@ if ($email && isset($_GET['order'])) {
     <p class="lead"><?= e(my_order_label($o)) ?> · <?= e(d($o['created_at'])) ?></p>
     <?php if (!empty($_GET['new']) && $pending): ?><div class="alert ok">Objednávka je založená. Zaplaťte ji převodem podle údajů níže, nebo kartou.</div><?php endif; ?>
     <div class="card">
-      <div class="lic-top"><div><div class="muted">K úhradě</div><div class="lic-big" style="margin:4px 0 0"><span class="n"><?= e(kc($o['total_kc'])) ?></span></div></div><?= my_order_pill($o) ?></div>
+      <div class="lic-top"><div><div class="muted"><?= $pending ? 'K úhradě' : 'Částka' ?></div><div class="lic-big" style="margin:4px 0 0"><span class="n"><?= e(kc($o['total_kc'])) ?></span></div></div><?= $unneeded ? my_unneeded_pill($unneeded) : my_order_pill($o) ?></div>
+      <?php if ($unneeded): ?>
+        <div class="alert <?= $unneeded === 'perpetual' ? 'ok' : 'warn' ?>" style="margin-top:14px"><?= my_unneeded_msg($unneeded) ?></div>
+      <?php endif; ?>
       <?php if ($pending): ?>
         <h2>Platba převodem</h2>
         <?php if ($acc === '' && $iban === ''): ?>
@@ -571,6 +635,7 @@ if ($email && isset($_GET['order'])) {
 if ($email && isset($_GET['renew'])) {
     $lic = my_license_of($pdo, $email, (int) $_GET['renew']);
     if (!$lic) my_fail('Licence nenalezena.');
+    if (!my_can_renew($lic)) my_fail(my_no_renew_msg($lic));   // 🔒 v3.0.650 — odkaz ze staré záložky
     $s = my_status($lic);
     $periods = my_renew_periods($lic);
     $bank = my_bank($pdo);
@@ -612,8 +677,9 @@ if ($email && isset($_GET['renew'])) {
 // ── Platby: nezaplacené + historie (?platby=1) ──
 if ($email && isset($_GET['platby'])) {
     $all = my_orders($pdo, $email);
-    $pending = array_values(array_filter($all, fn($o) => ($o['payment_status'] ?? '') === 'pending'));
-    $rest    = array_values(array_filter($all, fn($o) => ($o['payment_status'] ?? '') !== 'pending'));
+    // 🔒 v3.0.650 — nezaplacené prodloužení licence, která platí navždy, nepatří do „K zaplacení"
+    $pending = array_values(array_filter($all, fn($o) => ($o['payment_status'] ?? '') === 'pending' && !my_renewal_unneeded($pdo, $o)));
+    $rest    = array_values(array_filter($all, fn($o) => ($o['payment_status'] ?? '') !== 'pending' || my_renewal_unneeded($pdo, $o)));
     ob_start(); ?>
     <h1>Platby</h1>
     <p class="lead"><?= e($email) ?></p>
@@ -632,7 +698,7 @@ if ($email && isset($_GET['platby'])) {
       <?php if (!$rest): ?><p class="muted" style="padding:10px 0;margin:0">Zatím žádné platby.</p><?php else: ?>
       <table class="tbl"><?php foreach ($rest as $o): ?>
         <tr><td><div class="no"><?= e(my_order_label($o)) ?></div><div class="muted"><?= e($o['order_no']) ?> · <?= e(d($o['paid_at'] ?: $o['created_at'])) ?></div></td>
-            <td class="r"><?= e(kc($o['total_kc'])) ?></td><td class="r"><?= my_order_pill($o) ?></td></tr>
+            <td class="r"><?= e(kc($o['total_kc'])) ?></td><td class="r"><?= ($why = my_renewal_unneeded($pdo, $o)) ? my_unneeded_pill($why) : my_order_pill($o) ?></td></tr>
       <?php endforeach; ?></table>
       <?php endif; ?>
     </div>
@@ -644,14 +710,15 @@ if ($email && isset($_GET['platby'])) {
 // ── Přehled licencí (přihlášený) ──
 if ($email) {
     $lics = my_licenses($pdo, $email);
-    $pending = my_orders($pdo, $email, 'pending');
+    // 🔒 v3.0.650 — banner „nezaplacená objednávka" bez prodloužení licencí, které platí navždy
+    $pending = array_values(array_filter(my_orders($pdo, $email, 'pending'), fn($o) => !my_renewal_unneeded($pdo, $o)));
     ob_start(); ?>
     <h1>Vaše licence</h1>
     <p class="lead"><?= e($email) ?></p>
-    <?php if ($pending): $p0 = $pending[0]; ?>
+    <?php if ($pending): $p0 = $pending[0]; $nP = count($pending); /* v3.0.650 — tvary 2–4/5+, víc objednávek → součet a seznam */ ?>
       <div class="alert warn" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-        <span><?= count($pending) === 1 ? 'Máte nezaplacenou objednávku' : 'Máte ' . count($pending) . ' nezaplacené objednávky' ?> · <?= e(kc($p0['total_kc'])) ?></span>
-        <a class="btn sm" href="?order=<?= e(urlencode($p0['order_no'])) ?>">Zaplatit</a>
+        <span><?= $nP === 1 ? 'Máte nezaplacenou objednávku' : ('Máte ' . $nP . ($nP <= 4 ? ' nezaplacené objednávky' : ' nezaplacených objednávek')) ?> · <?= e(kc($nP === 1 ? $p0['total_kc'] : array_sum(array_map(fn($o) => (float) $o['total_kc'], $pending)))) ?></span>
+        <a class="btn sm" href="<?= $nP === 1 ? '?order=' . e(urlencode($p0['order_no'])) : '?platby=1' ?>"><?= $nP === 1 ? 'Zaplatit' : 'Zobrazit' ?></a>
       </div>
     <?php endif; ?>
     <?php if (!$lics): ?>
@@ -663,20 +730,25 @@ if ($email) {
         $masked = strlen($key) > 14 ? substr($key, 0, 10) . '••••' . substr($key, -4) : $key;
         $vydano = $l['issued_at'] ?? ($l['created_at'] ?? null);
         $renewFrom = my_renew_price($pdo, $l, my_renew_periods($l)[0]);
-        $canRenew = ($l['status'] ?? '') !== 'revoked' && ($s['rental'] || $s['vu']) && $renewFrom > 0;
-        $coreOnly = !$s['rental'] && $s['vu'] && $renewFrom <= 0;
-        $freePkg = (!$s['rental'] && !empty($l['free_package'])) ? (string) $l['free_package'] : ''; ?>
+        $canRenew = my_can_renew($l) && $renewFrom > 0;   // 🔒 v3.0.650 — stejné pravidlo jako server
+        $coreOnly = !$s['rental'] && $s['vu'] && $s['key'] !== 'revoked' && $renewFrom <= 0;   // v3.0.650 — ne u odvolané
+        $freePkg = (!$s['rental'] && !empty($l['free_package'])) ? (string) $l['free_package'] : '';
+        $freeName = $freePkg;   // v3.0.650 — v textu název balíčku, ne interní klíč
+        foreach ($rows as $r) if (strtolower((string) $r['key']) === strtolower($freePkg)) { $freeName = $r['name_cs'] ?: $freePkg; break; }
+        $forever = !$s['rental'] && !$s['vu'] && $s['key'] !== 'revoked'; ?>
       <section class="card">
         <div class="lic-top">
           <div><p class="lic-name"><?= e($nazev ?: 'APPEK licence') ?></p>
-            <div class="lic-sub"><?= $s['rental'] ? 'Měsíční pronájem' : 'Licence' ?><?= (!empty($l['install_url']) && $l['install_url'] !== $nazev) ? ' · ' . e($l['install_url']) : '' ?></div></div>
+            <div class="lic-sub"><?= $s['rental'] ? 'Měsíční pronájem' : ($forever ? 'Licence navždy' : 'Licence') ?><?= (!empty($l['install_url']) && $l['install_url'] !== $nazev) ? ' · ' . e($l['install_url']) : '' ?></div></div>
           <span class="pill <?= e($s['cls']) ?>"><?= e($s['label']) ?></span>
         </div>
-        <?php if ($s['vu']): ?>
+        <?php if ($s['key'] === 'revoked'): /* v3.0.650 — dřív „0 dny zbývá · platí do …" / „∞ bez expirace" */ ?>
+          <div class="lic-big"><span class="n">Odvolána</span><span class="t">licence je zablokovaná — napište nám na <a href="mailto:info@appek.cz">info@appek.cz</a></span></div>
+        <?php elseif ($s['vu']): ?>
           <div class="lic-big">
             <?php if (in_array($s['key'], ['expired', 'locked'], true)): ?><span class="n">Vypršelo</span><span class="t"><?= e(d($s['vu'])) ?></span>
             <?php elseif ($s['key'] === 'grace'): ?><span class="n"><?= (int) $s['days'] ?></span><span class="t"><?= dni((int) $s['days']) ?> odkladu · vypršelo <?= e(d($s['vu'])) ?></span>
-            <?php else: ?><span class="n"><?= (int) $s['days'] ?></span><span class="t"><?= dni((int) $s['days']) ?> zbývá · platí do <?= e(d($s['vu'])) ?></span><?php endif; ?>
+            <?php else: ?><span class="n"><?= (int) $s['days'] ?></span><span class="t"><?= dni((int) $s['days']) ?> <?= zbyva((int) $s['days']) ?> · platí do <?= e(d($s['vu'])) ?></span><?php endif; ?>
           </div>
           <div class="bar <?= e($s['cls'] === 'ok' ? '' : $s['cls']) ?>"><i style="width:<?= (int) $s['pct'] ?>%"></i></div>
         <?php else: ?>
@@ -687,10 +759,12 @@ if ($email) {
           <dt>Licenční klíč</dt><dd><span class="key"><?= e($masked) ?></span> <button class="btn ghost sm" type="button" data-copy="<?= e($key) ?>">Kopírovat</button></dd>
           <?php if ($vydano): ?><dt>Vydáno</dt><dd><?= e(d($vydano)) ?></dd><?php endif; ?>
         </dl>
-        <?php if ($freePkg !== '' && (!$s['vu'] || in_array($s['key'], ['expired'], true))): ?>
-        <p class="muted" style="margin:14px 0 0">Základ (Core) i balíček zdarma (<?= e($freePkg) ?>) vám běží napořád<?= $s['vu'] ? ' — vypnuté jsou jen placené balíčky, obnovíte je prodloužením.' : '.' ?></p>
+        <?php if ($forever): /* v3.0.650 — koupená licence = navždy VŠECHNY balíčky (dřív věta jen o core + zdarma) */ ?>
+        <p class="muted" style="margin:14px 0 0">Licence je navždy — základ i všechny balíčky vám běží napořád.</p>
+        <?php elseif ($freePkg !== '' && $s['key'] === 'expired'): ?>
+        <p class="muted" style="margin:14px 0 0">Základ (Core) i balíček zdarma (<?= e($freeName) ?>) vám běží napořád — vypnuté jsou jen placené balíčky, obnovíte je prodloužením.</p>
         <?php elseif ($coreOnly): ?>
-        <p class="muted" style="margin:14px 0 0">Základ (Core)<?= $freePkg !== '' ? ' i balíček zdarma (' . e($freePkg) . ')' : '' ?> vám běží napořád — datum platnosti se týká jen placených balíčků. Balíčky můžete přikoupit na <a href="https://appek.cz/checkout.html">appek.cz</a>.</p>
+        <p class="muted" style="margin:14px 0 0">Základ (Core)<?= $freePkg !== '' ? ' i balíček zdarma (' . e($freeName) . ')' : '' ?> vám běží napořád — datum platnosti se týká jen placených balíčků. Balíčky můžete přikoupit na <a href="https://appek.cz/checkout.html">appek.cz</a>.</p>
         <?php endif; ?>
         <?php if ($canRenew): ?>
         <div class="actions">
@@ -716,7 +790,7 @@ ob_start(); ?>
     <input type="email" id="email" name="email" required autocomplete="email" placeholder="vas@email.cz" autofocus>
     <button class="btn wide" type="submit" style="margin-top:14px">Poslat přihlašovací odkaz</button>
   </form>
-  <p class="muted" style="margin-top:16px">V portálu uvidíte stav licence a do kdy máte zaplaceno, licenci prodloužíte kartou nebo převodem a najdete tu historii plateb.</p>
+  <p class="muted" style="margin-top:16px">V portálu uvidíte stav licence a historii plateb. Pronájem tu prodloužíte kartou nebo převodem.</p>
 </div>
 <?php
 my_layout('Přihlášení', ob_get_clean());

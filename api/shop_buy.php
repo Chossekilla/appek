@@ -111,11 +111,14 @@ try {
     require_once __DIR__ . '/_shop_pricing_lib.php';
     $priced = shop_price_cart($pdo, is_array($d['packages'] ?? null) ? $d['packages'] : [], $rentalMonths);
     $total  = $priced['total'];
-    if (!$priced['packages'] || $total <= 0) {
+    // 🔒 v3.0.650 — košík MUSÍ obsahovat core: vydaný klíč ho obsahuje vždy (vendor/_license.php), takže
+    //   košík bez core = core navždy za cenu add-onu. Checkout core vynucuje; tohle chytá podvržený požadavek.
+    if (!$priced['packages'] || $total <= 0 || empty($priced['has_core'])) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'missing_fields']);
         exit;
     }
+    $tier = 'custom';  // v3.0.650 — typ objednávky určuje server (vlastní sestava s core), ne klient
     if (abs($clientTotal - $total) > 0.5) {
         error_log(sprintf('shop_buy: klient poslal total %.2f, server spočítal %.2f (%s)',
             $clientTotal, $total, implode(',', $priced['packages'])));
@@ -183,7 +186,9 @@ try {
         'url'  => trim($d['install_url'] ?? '') ?: null,
         'notes' => trim($d['notes'] ?? '') ?: null,
         'total' => $total,
-        'curr' => strtoupper(substr(trim($d['currency'] ?? 'CZK'), 0, 3)),
+        // 🔒 v3.0.650 — měnu určuje server (prodáváme v CZK): z klienta šlo poslat např. HUF → GoPay by
+        //   účtoval 12 990 HUF místo 12 990 Kč a callback kontroloval jen číslo částky.
+        'curr' => 'CZK',
         'pm'   => in_array(($d['payment_method'] ?? 'bank'), ['bank', 'card', 'crypto', 'manual'], true) ? $d['payment_method'] : 'bank',
         'loc'  => strtolower(substr(trim($d['locale'] ?? 'cs'), 0, 2)),
         'ip'   => $ip,

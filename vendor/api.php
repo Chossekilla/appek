@@ -159,6 +159,14 @@ if ($action === 'update' && $method === 'POST') {
         $set[] = "rental = :rental";
         $params['rental'] = !empty($d['rental']) ? 1 : 0;
     }
+    // 🐛 v3.0.650 — změna platnosti přepočítá stav: vypršelá licence nastavená na ∞ / budoucí datum je
+    //   zase aktivní (dřív zůstala navždy 'expired'), odvolaná zůstává odvolaná. MySQL vyhodnocuje SET
+    //   zleva → CASE už vidí NOVÉ expires_at (přiřazení výše).
+    if (array_key_exists('expires_at', $d)) {
+        $set[] = "status = CASE WHEN status = 'revoked' THEN 'revoked'
+                                WHEN expires_at IS NOT NULL AND expires_at < CURDATE() THEN 'expired'
+                                ELSE 'active' END";
+    }
     if (!$set) vendor_json_error('Nic ke změně');
 
     try {

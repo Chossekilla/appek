@@ -33,6 +33,19 @@
 
 require_once __DIR__ . '/_lib.php';
 
+/**
+ * 🐛 v3.0.650 — expires_at pro klienta. Licence BEZ DATA (koupená = navždy) → '' místo null:
+ *   instalace v3.0.301–3.0.643 ukládají `expires_at ?? předchozí` → explicitní null jim NECHÁ staré
+ *   datum (po převodu licencí na „navždy" by se jim po něm vypnuly balíčky). '' berou všechny verze
+ *   jako „bez expirace" (license_validity: !$vu → active), od v3.0.644 se '' mapuje na null.
+ *   Licence neexistuje → null (klient si nechá, co měl — beze změny).
+ */
+function vendor_hb_expires($licenseRow) {
+    if (!$licenseRow) return null;
+    $exp = $licenseRow['expires_at'] ?? null;
+    return ($exp === null || $exp === '') ? '' : (string) $exp;
+}
+
 // 🐛 v3.0.644 — jak dlouho po reissue se starý klíč ještě přijímá (jen z původní instalace)
 const SUPERSEDED_GRACE_DAYS = 30;
 
@@ -302,7 +315,8 @@ try {
             },
             // 🆕 v3.0.387 P1-C — pošli expires_at i v pirate větvi (když licence existuje), ať si klient
             //   nepřepíše datum na null fallbackem (locked = i legit migrace serveru, viz P1-A/P1-B unlock).
-            'expires_at'     => (isset($licenseRow['expires_at']) ? $licenseRow['expires_at'] : null),
+            // 🐛 v3.0.650 — licence bez data → '' (ne null), viz vendor_hb_expires()
+            'expires_at'     => vendor_hb_expires($licenseRow),
             // 🆕 pronájem flag i v pirate větvi (locked = i legit migrace serveru) — ať klient neztratí rental
             'rental'         => !empty($licenseRow['rental']) ? 1 : 0,
             // 🐛 v3.0.644 — licence je u nás zamčená (3× mismatch / lock_state / revoked) → klient
@@ -380,7 +394,7 @@ try {
         'message'        => $superseded
             ? 'Dodavatel vydal pro tuto licenci nový klíč (změna balíčků). Vložte ho v Nastavení → Balíčky → Aktualizovat klíč.'
             : 'Heartbeat zaznamenán.',
-        'expires_at'     => $licenseRow['expires_at'] ?? null,
+        'expires_at'     => vendor_hb_expires($licenseRow),  // 🐛 v3.0.650 — bez data → ''
         // 🎁 v3.0.647 — balíček zdarma ke core: po vypršení roční licence jede dál
         'free_package'   => $licenseRow['free_package'] ?? null,
         // 🆕 PRONÁJEM (my.appek.cz): rental=1 → klient po grace hard-lockne CELOU appku (ne jen balíčky).

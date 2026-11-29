@@ -72,11 +72,29 @@ if ($status['state'] === 'PAID' && $_paidKc > 0 && abs($_paidKc - $_dueKc) > 0.0
     echo "amount mismatch\n";
     exit;
 }
+// 🔒 v3.0.650 — ověř i MĚNU: stejné číslo v HUF ≠ v Kč (objednávky jsou v CZK, viz shop_buy)
+$_paidCur = strtoupper((string) ($status['raw']['currency'] ?? ''));
+if ($status['state'] === 'PAID' && $_paidCur !== '' && $_paidCur !== 'CZK') {
+    error_log("gopay_callback: currency mismatch order=$orderNo paid_currency=$_paidCur — NEoznačeno paid");
+    try {
+        vendor_send_admin_alert('APPEK — GoPay platba v jiné měně: ' . $orderNo,
+            "Platba objednávky $orderNo přišla v měně $_paidCur (objednávka je v Kč).\n"
+            . 'Objednávka NEbyla označena jako zaplacená a licence se nevystavila. Zkontroluj platbu v GoPay a vrať ji.');
+    } catch (Throwable $e) { error_log('gopay_callback alert: ' . $e->getMessage()); }
+    http_response_code(409);
+    echo "currency mismatch\n";
+    exit;
+}
 
 // Stav PAID → označit zaplaceno + vygenerovat licenci + odeslat e-mail
 if ($status['state'] === 'PAID' && $order['payment_status'] !== 'paid') {
-    $pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'paid', paid_at = NOW() WHERE id = :id")
-        ->execute(['id' => $order['id']]);
+    // 🔒 v3.0.650 — objednávku zabere jen JEDNA notifikace (souběh dřív = 2 licence, od v648 obě navždy)
+    require_once __DIR__ . '/_shop_pricing_lib.php';
+    if (!shop_claim_paid($pdo, (int) $order['id'])) {
+        echo "OK · already paid\n";
+        exit;
+    }
+    $order['payment_status'] = 'paid';
 
     // 📈 Serverové GA4 měření (nezávislé na souhlasu/prohlížeči) — každý prodej se započítá (i pronájem)
     require_once __DIR__ . '/_ga4_mp.php';
@@ -85,47 +103,20 @@ if ($status['state'] === 'PAID' && $order['payment_status'] !== 'paid') {
     // 🆕 PRODLOUŽENÍ (my.appek.cz): objednávka s renew_license_id → posuň expiraci STÁVAJÍCÍ licence.
     //   v3.0.597 — sdílená vendor_apply_renewal() (i pro převod přes vendor „zaplaceno"); typ licence
     //   se NEMĚNÍ (dřív natvrdo rental=1 → roční licence by se prodloužením změnila na pronájem).
+    //   v3.0.650 — licence navždy / odvolaná / smazaná se neprodlouží (skipped) → dodavatel dostane upozornění vrátit platbu.
     if ((int) ($order['renew_license_id'] ?? 0) > 0) {
         require_once $vendorRoot . '/_renewal.php';
-        $order['payment_status'] = 'paid';
         $res = vendor_apply_renewal($pdo, $order, 'gopay_callback');
-        echo 'OK · paid · renewal ' . ($res ? 'extended ' . $res['months'] . 'm' : 'already applied') . "\n";
+        echo 'OK · paid · renewal ' . (!$res ? 'already applied'
+            : (!empty($res['skipped']) ? 'NOT applied (' . $res['skipped'] . ' — refund)' : 'extended ' . $res['months'] . 'm')) . "\n";
         exit;
     }
 
-    // Auto-generate licence (jen pokud ještě není)
+    // Auto-generate licence (jen pokud ještě není) — v3.0.650 sdílené vystavení: koupě navždy, pronájem s datem
     if (empty($order['license_id'])) {
-        $packages = json_decode($order['packages_json'] ?? '[]', true) ?: [];
-        $packages = array_filter($packages, fn($k) => $k !== 'core');
-        $key = license_generate_with_packages($packages);
-        // 🆕 PRONÁJEM (Fáze 2): rental_months>0 → rental licence (expires=+N měsíců), jinak roční.
-        $rentalMonths = (int) ($order['rental_months'] ?? 0);
-        $isRental = $rentalMonths > 0;
-        $expires = date('Y-m-d', strtotime($isRental ? "+{$rentalMonths} months" : '+1 year'));
-
-        $pdo->prepare("
-            INSERT INTO vendor_licenses
-              (license_key, customer_name, customer_company, customer_email, customer_phone,
-               install_url, note, expires_at, status, price_kc, paid, rental)
-            VALUES (:k, :n, :c, :e, :p, :u, :note, :exp, 'active', :pr, 1, :rt)
-        ")->execute([
-            'k' => $key,
-            'n' => $order['customer_name'],
-            'c' => $order['customer_company'],
-            'e' => $order['customer_email'],
-            'p' => $order['customer_phone'],
-            'u' => $order['install_url'],
-            'note' => ($isRental ? "Pronájem {$rentalMonths} měs. · " : "") . "Auto-generated z GoPay · order {$order['order_no']}",
-            'exp' => $expires,
-            'pr' => $order['total_kc'],
-            'rt' => $isRental ? 1 : 0,
-        ]);
-        $licenseId = (int) $pdo->lastInsertId();
-        // 🎁 v3.0.647 — balíček zdarma ke core → na licenci (+ roční jen core+zdarma = bez expirace)
-        require_once __DIR__ . '/_shop_pricing_lib.php';
-        try { shop_licence_apply_free($pdo, $licenseId, $order); } catch (Throwable $e) { error_log('free_package: ' . $e->getMessage()); }
-        $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, license_key = :lk WHERE id = :id")
-            ->execute(['lid' => $licenseId, 'lk' => $key, 'id' => $order['id']]);
+        $lic = shop_issue_licence($pdo, $order, "Auto-generated z GoPay · order {$order['order_no']}");
+        $licenseId = $lic['id'];
+        $key = $lic['key'];
 
         // Auto-email
         try {

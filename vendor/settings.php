@@ -508,11 +508,12 @@ if (!$totpEnabled) {
           </div>
           <div>
             <label>Měna</label>
+            <!-- v3.0.650 — licence se prodávají v Kč a Stripe účtuje vždy CZK (stripe_shop_currency); EUR/USD
+                 by bez převodu naúčtovalo stejné číslo v cizí měně, proto volba zmizela -->
             <select name="stripe_currency">
-              <option value="czk" <?= $strCfg['stripe_currency'] === 'czk' ? 'selected' : '' ?>>CZK</option>
-              <option value="eur" <?= $strCfg['stripe_currency'] === 'eur' ? 'selected' : '' ?>>EUR</option>
-              <option value="usd" <?= $strCfg['stripe_currency'] === 'usd' ? 'selected' : '' ?>>USD</option>
+              <option value="czk" selected>CZK</option>
             </select>
+            <div style="font-size:11px;color:#86868b;margin-top:4px">Ceny licencí jsou v Kč — Stripe účtuje vždy v CZK.</div>
           </div>
         </div>
 

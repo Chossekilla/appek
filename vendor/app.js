@@ -363,7 +363,7 @@ function openGenerateModal(prefill) {
           <small>Prázdné = navždy</small>
         </label>
         <label><span class="lbl">Cena (Kč)</span>
-          <input type="number" name="price_kc" min="0" step="100" placeholder="0" oninput="this.dataset.userEdited='1'">
+          <input type="number" name="price_kc" min="0" step="any" placeholder="0" oninput="this.dataset.userEdited='1'">
         </label>
       </div>
       <label><span class="lbl">Poznámka</span>
@@ -439,7 +439,7 @@ function openEditModal(id) {
       <label><span class="lbl">URL instalace</span><input type="url" name="install_url" value="${esc(r.install_url ?? '')}"></label>
       <div class="grid-2">
         <label><span class="lbl">Expirace</span><input type="date" name="expires_at" value="${esc(r.expires_at ?? '')}"></label>
-        <label><span class="lbl">Cena (Kč)</span><input type="number" name="price_kc" min="0" step="100" value="${esc(r.price_kc ?? '')}" data-user-edited="1"></label>
+        <label><span class="lbl">Cena (Kč)</span><input type="number" name="price_kc" min="0" step="any" value="${esc(r.price_kc ?? '')}" data-user-edited="1"></label>
       </div>
       <div class="lic-presets" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:-4px 0 8px">
         <span style="font-size:11px;color:#86868b">⏱️ Prodloužit:</span>
@@ -479,13 +479,21 @@ async function submitEdit(id) {
   const orig = lic ? licensePackagesFromKey(lic.license_key).slice().sort().join(',') : '';
   const chosen = Array.from(form.querySelectorAll('input[name="pkg"]:checked')).map(el => el.value).sort();
   const pkgChanged = chosen.join(',') !== orig;
+  // 🐛 v3.0.650 — posílej jen pole, která vendor v modalu ZMĚNIL (proti řádku, se kterým se modal otevřel).
+  //   Starý tab by jinak přepsal novější stav v DB (např. licenci převedenou na „navždy" vrátil na staré datum).
+  const norm = v => (v === null || v === undefined) ? '' : String(v);
+  const changed = { id };
+  Object.keys(data).forEach(k => {
+    if (k !== 'id' && (!lic || norm(lic[k]) !== norm(data[k]))) changed[k] = data[k];
+  });
+  const fieldsChanged = Object.keys(changed).length > 1;
   try {
     let newKey = null;
     if (pkgChanged) {
       const rr = await api('reissue', { method: 'POST', body: { id, packages: chosen } });
       newKey = rr && rr.license && rr.license.license_key;
     }
-    await api('update', { method: 'POST', body: data });
+    if (fieldsChanged) await api('update', { method: 'POST', body: changed });
     closeModal();
     loadStats(); loadLicenses();
     if (newKey) {
@@ -496,7 +504,7 @@ async function submitEdit(id) {
         <div class="form-actions"><button class="btn btn-primary" onclick="closeModal()">Hotovo</button></div>
       `);
     } else {
-      toast('✅ Uloženo');
+      toast(fieldsChanged ? '✅ Uloženo' : 'Beze změny');
     }
   } catch (e) { alert('Chyba: ' + e.message); }
 }

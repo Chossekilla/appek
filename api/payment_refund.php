@@ -101,7 +101,9 @@ try {
         ->execute(['id' => $order['id']]);
 
     // Revoke licenci pokud byla vygenerována
-    if (!empty($order['license_id'])) {
+    // 🔒 v3.0.650 — NE u prodloužení: license_id je tam zákazníkova STÁVAJÍCÍ (koupená) licence —
+    //   vrácení platby za prodloužení ji nesmí odvolat (zamkla by se celá instalace).
+    if (!empty($order['license_id']) && (int) ($order['renew_license_id'] ?? 0) <= 0) {
         $pdo->prepare("
             UPDATE vendor_licenses
             SET status = 'revoked', revoked_at = NOW(), revoke_reason = :r
@@ -115,7 +117,9 @@ try {
         'ok'       => true,
         'gateway'  => $isStripe ? 'stripe' : 'gopay',
         'amount_kc'=> $amountKc ?? (float) $order['total_kc'],
-        'message'  => 'Refund úspěšný. Licence revoked.',
+        'message'  => (int) ($order['renew_license_id'] ?? 0) > 0
+            ? 'Refund úspěšný. Prodloužení — licence zůstává beze změny.'
+            : 'Refund úspěšný. Licence revoked.',
     ]);
 } catch (Throwable $e) {
     error_log('payment_refund: ' . $e->getMessage());

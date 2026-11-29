@@ -189,6 +189,21 @@ function vendor_smtp_send(array $cfg, string $to, string $subject, string $bodyH
  */
 // 🆕 v2.9.208 — Notifikace pro vendor admina o nové platbě.
 // Příjemce: vendor_settings.admin_notification_email → fallback mail_from_email.
+/**
+ * 🆕 v3.0.650 — krátké upozornění dodavateli, které vyžaduje ruční krok (např. vrátit platbu).
+ *   Adresa stejná jako u notifikací o platbách (admin_notification_email, jinak odesílatel).
+ */
+function vendor_send_admin_alert(string $subject, string $text): bool {
+    $cfg = vendor_mail_settings();
+    $to  = $cfg['admin_notification_email'] ?? '';
+    if (!$to) $to = $cfg['mail_from_email'] ?? '';
+    if (!$to || !filter_var($to, FILTER_VALIDATE_EMAIL)) return false;
+    $html = '<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;padding:20px;color:#1d1d1f">'
+          . '<h2 style="margin:0 0 10px;font-size:18px">' . htmlspecialchars($subject) . '</h2>'
+          . '<p style="white-space:pre-line;line-height:1.6;color:#3a3a3c;margin:0">' . htmlspecialchars($text) . '</p></div>';
+    return vendor_send_mail($to, $subject, $html, $text);
+}
+
 function vendor_send_admin_notification(array $order, array $license, string $kind = 'payment'): bool {
     $cfg = vendor_mail_settings();
     $to  = $cfg['admin_notification_email'] ?? '';
@@ -389,7 +404,10 @@ HTML;
     $text .= "  Variabilní symbol:  {$vs}\n\n";
     $text .= "LICENČNÍ KLÍČ\n";
     $text .= "    {$license['license_key']}\n\n";
-    $text .= "Doživotní licence pro jednu instalaci · Aktualizace zdarma 12 měsíců.\n\n";
+    // v3.0.650 — textová část rozlišuje pronájem stejně jako HTML ($licSubtitle)
+    $text .= ($isRental
+        ? "Měsíční pronájem · platí do {$validUntil}. Správa a prodloužení: https://my.appek.cz"
+        : "Doživotní licence pro jednu instalaci · Aktualizace zdarma 12 měsíců.") . "\n\n";
     $text .= "CO DÁL?\n";
     $text .= "  1. Stáhněte APPEK z: {$downloadUrl}\n";
     $text .= "  2. Rozbalte ZIP na hostingu do public_html/\n";

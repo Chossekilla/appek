@@ -45,8 +45,11 @@ try {
         echo json_encode(['ok' => false, 'error' => 'order_not_found']);
         exit;
     }
-    if ($order['payment_status'] === 'paid') {
-        echo json_encode(['ok' => false, 'error' => 'already_paid']);
+    // 🔒 v3.0.650 — nezakládej platbu za zaplacenou/vrácenou objednávku ani za prodloužení licence,
+    //   která platí navždy / je odvolaná (platba by nic neprodloužila)
+    require_once __DIR__ . '/_shop_pricing_lib.php';
+    if ($why = shop_order_unpayable($pdo, $order)) {
+        echo json_encode(['ok' => false, 'error' => $why]);
         exit;
     }
 
@@ -54,7 +57,7 @@ try {
     $session = gopay_create_payment([
         'order_no'         => $order['order_no'],
         'amount_kc'        => (float) $order['total_kc'],
-        'currency'         => $order['currency'] ?? 'CZK',
+        'currency'         => 'CZK',   // v3.0.650 — vždy Kč (ne z řádku objednávky)
         'description'      => 'APPEK B2B — ' . ($order['tier'] ?? 'licence'),
         'customer_email'   => $order['customer_email'],
         'customer_name'    => $order['customer_name'],

@@ -18,7 +18,11 @@ $pdo  = vendor_db();
 $currentPage = 'shop';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') vendor_csrf_check();  // 🔐 CSRF
-$flash_ok = null;
+// v3.0.650 — hláška z POST akce přežije přesměrování (dřív se po redirectu ztratila)
+vendor_session_start();
+$flash_ok   = $_SESSION['shop_flash_ok'] ?? null;
+$flash_warn = $_SESSION['shop_flash_warn'] ?? null;   // vyžaduje akci (např. vrátit platbu) — červeně
+unset($_SESSION['shop_flash_ok'], $_SESSION['shop_flash_warn']);
 $flash_err = null;
 
 // ─── POST akce ──────────────────────────────────────────────────
@@ -42,9 +46,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ((int) ($order['renew_license_id'] ?? 0) > 0) {
                 require_once __DIR__ . '/_renewal.php';
                 $res = vendor_apply_renewal($pdo, $order, (string) ($user['username'] ?? 'vendor'));
-                $flash_ok = $res
-                    ? 'Zaplaceno — licence prodloužena o ' . (int) $res['months'] . ' měs. (platí do ' . date('j. n. Y', strtotime((string) $res['expires_at'])) . '), zákazník dostal e-mail.'
-                    : 'Zaplaceno — prodloužení už bylo provedeno dříve.';
+                if ($res && !empty($res['skipped'])) {
+                    // v3.0.650 — licence navždy / odvolaná / smazaná: nic se neprodloužilo, platbu je potřeba vyřešit
+                    $flash_ok = null;
+                    $flash_warn = 'Zaplaceno, ale prodloužení se neprovedlo: ' . htmlspecialchars(vendor_renewal_skip_text($res['skipped']))
+                                . '. Licence zůstala beze změny — vyřeš platbu (postup přišel e-mailem, u objednávky je poznámka).';
+                } else {
+                    $flash_ok = !$res
+                        ? 'Zaplaceno — prodloužení už bylo provedeno dříve.'
+                        : 'Zaplaceno — licence prodloužena o ' . (int) $res['months'] . ' měs. (platí do ' . date('j. n. Y', strtotime((string) $res['expires_at'])) . '), zákazník dostal e-mail.';
+                }
             }
         } elseif ($action === 'mark_cancelled') {
             $pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'cancelled' WHERE id = :id")
@@ -58,41 +69,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!empty($order['license_id'])) {
                 throw new Exception('Licence už vygenerována.');
             }
-            $packages = json_decode($order['packages_json'] ?? '[]', true) ?: [];
-            $packages = array_filter($packages, fn($k) => $k !== 'core'); // core je default
-            $key = license_generate_with_packages($packages);
-
-            // 🆕 PRONÁJEM (Fáze 2): rental_months>0 → rental licence (expires=+N měsíců), jinak 1 rok.
-            $rentalMonths = (int) ($order['rental_months'] ?? 0);
-            $isRental = $rentalMonths > 0;
-            $expires = date('Y-m-d', strtotime($isRental ? "+{$rentalMonths} months" : '+1 year'));
-
-            $ins = $pdo->prepare("
-                INSERT INTO vendor_licenses
-                  (license_key, customer_name, customer_company, customer_email, customer_phone,
-                   install_url, note, expires_at, status, price_kc, paid, issued_by_id, rental)
-                VALUES (:k, :n, :c, :e, :p, :u, :note, :exp, 'active', :pr, 1, :uid, :rt)
-            ");
-            $ins->execute([
-                'k' => $key,
-                'n' => $order['customer_name'],
-                'c' => $order['customer_company'],
-                'e' => $order['customer_email'],
-                'p' => $order['customer_phone'],
-                'u' => $order['install_url'],
-                'note' => ($isRental ? "Pronájem {$rentalMonths} měs. · " : "") . "Auto-generated z objednávky " . $order['order_no'],
-                'exp' => $expires,
-                'pr' => $order['total_kc'],
-                'uid' => $user['id'],
-                'rt' => $isRental ? 1 : 0,
-            ]);
-            $licenseId = (int) $pdo->lastInsertId();
-            // 🎁 v3.0.647 — balíček zdarma ke core → na licenci (+ roční jen core+zdarma = bez expirace)
+            // 🆕 v3.0.650 — zaplacené PRODLOUŽENÍ bez provedení (např. výpadek při „zaplaceno") → dokonči
+            //   prodloužení STÁVAJÍCÍ licence; dřív se vystavil nový klíč (pronájem na 12 měs. → po roce zámek).
+            if ((int) ($order['renew_license_id'] ?? 0) > 0) {
+                require_once __DIR__ . '/_renewal.php';
+                $res = vendor_apply_renewal($pdo, $order, (string) ($user['username'] ?? 'vendor'));
+                if ($res && !empty($res['skipped'])) {
+                    $_SESSION['shop_flash_warn'] = 'Prodloužení se neprovedlo: ' . htmlspecialchars(vendor_renewal_skip_text($res['skipped']))
+                        . '. Licence zůstala beze změny — vyřeš platbu (postup přišel e-mailem, u objednávky je poznámka).';
+                } else {
+                    $_SESSION['shop_flash_ok'] = !$res
+                        ? 'Prodloužení už bylo provedeno dříve.'
+                        : 'Licence prodloužena o ' . (int) $res['months'] . ' měs. (platí do ' . date('j. n. Y', strtotime((string) $res['expires_at'])) . '), zákazník dostal e-mail.';
+                }
+                header('Location: shop.php' . (isset($_POST['detail']) ? '?detail=' . $orderId : ''));
+                exit;
+            }
+            // v3.0.650 — sdílené vystavení (koupě navždy, pronájem s datem a rental=1)
             require_once __DIR__ . '/../api/_shop_pricing_lib.php';
-            try { shop_licence_apply_free($pdo, $licenseId, $order); } catch (Throwable $e) { error_log('free_package: ' . $e->getMessage()); }
-
-            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, license_key = :lk WHERE id = :id")
-                ->execute(['lid' => $licenseId, 'lk' => $key, 'id' => $orderId]);
+            $lic = shop_issue_licence($pdo, $order, 'Auto-generated z objednávky ' . $order['order_no'], (int) $user['id']);
+            $licenseId = $lic['id'];
+            $key = $lic['key'];
 
             vendor_audit($pdo, $user, 'shop_license_gen', ['id' => $licenseId, 'license_key' => $key], $order['order_no']);
 
@@ -122,6 +119,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flash_ok = "Licence vygenerována: <code>$key</code>. ⚠️ E-mail se nepodařilo odeslat (" . htmlspecialchars($emailErr ?: 'mail() nedostupný') . "). Pošli klíč ručně.";
             }
         }
+        if ($flash_ok)   $_SESSION['shop_flash_ok'] = $flash_ok;
+        if ($flash_warn) $_SESSION['shop_flash_warn'] = $flash_warn;
         header('Location: shop.php' . (isset($_POST['detail']) ? '?detail=' . $orderId : ''));
         exit;
     } catch (Throwable $e) {
@@ -231,6 +230,7 @@ if ($detailId > 0) {
     <a href="shop-coupons.php" class="btn-master primary" style="text-decoration:none">🎟️ Slevové kupony</a>
   </div>
 
+  <?php if ($flash_warn): ?><div class="flash err">⚠️ <?= $flash_warn ?></div><?php endif; ?>
   <?php if ($flash_ok): ?><div class="flash ok">✅ <?= $flash_ok ?></div><?php endif; ?>
   <?php if ($flash_err): ?><div class="flash err">❌ <?= htmlspecialchars($flash_err) ?></div><?php endif; ?>
 
@@ -344,7 +344,7 @@ if ($detailId > 0) {
             <input type="hidden" name="action" value="generate_license">
             <input type="hidden" name="id" value="<?= (int) $detail['id'] ?>">
             <input type="hidden" name="detail" value="1">
-            <button type="submit" class="btn-master primary">🔑 Vygenerovat licenci</button>
+            <button type="submit" class="btn-master primary"><?= (int) ($detail['renew_license_id'] ?? 0) > 0 ? '🗓️ Provést prodloužení' : '🔑 Vygenerovat licenci' ?></button>
           </form>
         <?php endif; ?>
         <?php if ($detail['license_id']): ?>
@@ -408,7 +408,10 @@ if ($detailId > 0) {
               <br><span title="Slevový kupon: <?= htmlspecialchars($o['coupon_code']) ?><?= (isset($o['discount_kc']) && (float) $o['discount_kc'] > 0) ? ' (−' . number_format((float) $o['discount_kc'], 0, ',', ' ') . ' Kč)' : '' ?>" style="font-size:11px;color:#208438;white-space:nowrap;font-weight:700">🎟️ <?= htmlspecialchars($o['coupon_code']) ?></span>
             <?php endif; ?>
           </td>
-          <td><span class="badge <?= htmlspecialchars($o['payment_status']) ?>"><?= htmlspecialchars($o['payment_status']) ?></span></td>
+          <td><span class="badge <?= htmlspecialchars($o['payment_status']) ?>"><?= htmlspecialchars($o['payment_status']) ?></span>
+            <?php if (str_contains((string) ($o['notes'] ?? ''), 'PRODLOUŽENÍ NEPROVEDENO')): /* v3.0.650 — viz vendor_apply_renewal */ ?>
+              <br><span title="Zaplacené prodloužení se neprovedlo — vyřeš platbu (detail objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ vyřešit platbu</span>
+            <?php endif; ?></td>
           <td>
             <?php if ($o['license_key']): ?>
               <code style="font-size:10px"><?= htmlspecialchars(substr($o['license_key'], 0, 11)) ?>…</code>

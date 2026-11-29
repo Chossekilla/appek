@@ -50,11 +50,18 @@ try {
 
     $stripePaymentStatus = $session['payment_status'] ?? 'unpaid';  // 'paid' | 'unpaid' | 'no_payment_required'
     $stripeStatus = $session['status'] ?? 'open';                    // 'open' | 'complete' | 'expired'
-    $orderNo = $orderNoIn ?: ($session['client_reference_id'] ?? ($session['metadata']['order_no'] ?? ''));
+    // 🔒 v3.0.650 — objednávku určuje SESSION (client_reference_id), ne parametr ?order= z prohlížeče
+    //   (dřív: jedna zaplacená session + cizí ?order= → „zaplatila" libovolnou objednávku).
+    $orderNo = (string) ($session['client_reference_id'] ?? ($session['metadata']['order_no'] ?? ''));
 
     if (!$orderNo) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'missing_order_no']);
+        exit;
+    }
+    if ($orderNoIn !== '' && !hash_equals($orderNo, $orderNoIn)) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'order_mismatch']);
         exit;
     }
 
@@ -84,7 +91,8 @@ try {
     }
 
     // 4) Pokud Stripe říká NOT paid → vrátit pending/failed bez akce
-    if ($stripePaymentStatus !== 'paid') {
+    // v3.0.650 — 'no_payment_required' = objednávka za 0 Kč (kupon); částku 0 = 0 ověří stripe_session_mismatch
+    if (!in_array($stripePaymentStatus, ['paid', 'no_payment_required'], true)) {
         $st = ($stripeStatus === 'expired') ? 'failed' : 'pending';
         echo json_encode([
             'ok' => true,
@@ -97,47 +105,56 @@ try {
     }
 
     // 5) Stripe říká PAID — provedeme stejný workflow jako webhook
-    $pdo->prepare("
-        UPDATE vendor_shop_orders
-        SET payment_status = 'paid', paid_at = NOW(), payment_id = :pid
-        WHERE id = :id
-    ")->execute([
-        'pid' => $session['payment_intent'] ?? $session['id'],
-        'id'  => $order['id'],
-    ]);
+    // 🔒 v3.0.650 — sedí částka + měna s objednávkou? (jinak NEoznačit, dořeší dodavatel)
+    $mismatch = stripe_session_mismatch($session, $order);
+    if ($mismatch !== null) {
+        error_log("stripe_session_verify: $mismatch · order=$orderNo — NEoznačeno paid");
+        try {
+            vendor_send_admin_alert('APPEK — Stripe platba nesedí s objednávkou ' . $orderNo,
+                "$mismatch.\nObjednávka NEbyla označena jako zaplacená a licence se nevystavila. Zkontroluj platbu ve Stripe.");
+        } catch (Throwable $e) { error_log('stripe_session_verify alert: ' . $e->getMessage()); }
+        http_response_code(409);
+        echo json_encode(['ok' => false, 'error' => 'amount_mismatch', 'order_no' => $orderNo]);
+        exit;
+    }
+
+    // 🔒 v3.0.650 — zabere jen jedna cesta (tahle často běží souběžně s webhookem → jinak 2 licence)
+    require_once __DIR__ . '/_shop_pricing_lib.php';
+    if (!shop_claim_paid($pdo, (int) $order['id'], (string) (($session['payment_intent'] ?? '') ?: $session['id']))) {
+        $again = $pdo->prepare("SELECT license_key, customer_email FROM vendor_shop_orders WHERE id = :id");
+        $again->execute(['id' => $order['id']]);
+        $o2 = $again->fetch() ?: [];
+        echo json_encode(['ok' => true, 'status' => 'paid', 'order_no' => $orderNo,
+                          'license_key' => $o2['license_key'] ?? null, 'email' => $o2['customer_email'] ?? $order['customer_email'],
+                          'note' => 'already_processed']);
+        exit;
+    }
+    $order['payment_status'] = 'paid';
 
     // 📈 Serverové GA4 měření (nezávislé na souhlasu/prohlížeči) — každý prodej se započítá
     require_once __DIR__ . '/_ga4_mp.php';
     ga4_mp_purchase($order);
 
-    // Generate license
-    $packages = json_decode($order['packages_json'] ?? '[]', true) ?: [];
-    $packages = array_filter($packages, fn($k) => $k !== 'core');
-    $key = license_generate_with_packages($packages);
-    $expires = date('Y-m-d', strtotime('+1 year'));
+    // 🆕 v3.0.650 — PRODLOUŽENÍ (renew_license_id) → prodlouží stávající licenci, žádný nový klíč
+    if ((int) ($order['renew_license_id'] ?? 0) > 0) {
+        require_once $vendorRoot . '/_renewal.php';
+        $res = vendor_apply_renewal($pdo, $order, 'stripe_session_verify');
+        echo json_encode(['ok' => true, 'status' => 'paid', 'order_no' => $orderNo, 'email' => $order['customer_email'],
+                          'note' => !$res ? 'already_processed' : (!empty($res['skipped']) ? 'renewal_not_applied' : 'renewed')]);
+        exit;
+    }
 
-    $pdo->prepare("
-        INSERT INTO vendor_licenses
-          (license_key, customer_name, customer_company, customer_email, customer_phone,
-           install_url, note, expires_at, status, price_kc, paid)
-        VALUES (:k, :n, :c, :e, :p, :u, :note, :exp, 'active', :pr, 1)
-    ")->execute([
-        'k'    => $key,
-        'n'    => $order['customer_name'],
-        'c'    => $order['customer_company'],
-        'e'    => $order['customer_email'],
-        'p'    => $order['customer_phone'],
-        'u'    => $order['install_url'],
-        'note' => "Auto-generated z stripe_session_verify (Stripe) · order $orderNo",
-        'exp'  => $expires,
-        'pr'   => $order['total_kc'],
-    ]);
-    $licenseId = (int) $pdo->lastInsertId();
-    // 🎁 v3.0.647 — balíček zdarma ke core → na licenci (tahle cesta často předběhne webhook)
-    require_once __DIR__ . '/_shop_pricing_lib.php';
-    try { shop_licence_apply_free($pdo, $licenseId, $order); } catch (Throwable $e) { error_log('free_package: ' . $e->getMessage()); }
-    $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, license_key = :lk WHERE id = :id")
-        ->execute(['lid' => $licenseId, 'lk' => $key, 'id' => $order['id']]);
+    // v3.0.650 — objednávka už licenci má (zrušená po vystavení a znovu zaplacená) → druhou nevystavuj
+    if (!empty($order['license_id'])) {
+        echo json_encode(['ok' => true, 'status' => 'paid', 'order_no' => $orderNo, 'license_key' => $order['license_key'] ?? null,
+                          'email' => $order['customer_email'], 'note' => 'already_processed']);
+        exit;
+    }
+
+    // Generate license — v3.0.650 sdílené vystavení (koupě navždy, PRONÁJEM s datem a rental=1)
+    $lic = shop_issue_licence($pdo, $order, "Auto-generated z stripe_session_verify (Stripe) · order $orderNo");
+    $licenseId = $lic['id'];
+    $key = $lic['key'];
 
     // Send license email
     $emailOk = false;

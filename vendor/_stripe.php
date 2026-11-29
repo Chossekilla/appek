@@ -97,6 +97,42 @@ function stripe_request(string $method, string $endpoint, array $params = []): a
 }
 
 /**
+ * 🔒 v3.0.650 — sedí zaplacená Checkout Session s objednávkou? (stejná kontrola jako GoPay callback)
+ *   • session patří k TÉTO objednávce: client_reference_id (nebo metadata.order_no) == order_no
+ *     (stripe_session_verify dřív věřil parametru ?order= → jedna zaplacená session „zaplatila" cokoli);
+ *   • zaplacená částka == total_kc v haléřích a měna == měna z nastavení.
+ * Vrací null = sedí, jinak popis rozdílu (do logu / upozornění dodavateli).
+ */
+function stripe_session_mismatch(array $session, array $order): ?string {
+    $ref = (string) ($session['client_reference_id'] ?? ($session['metadata']['order_no'] ?? ''));
+    if ($ref === '' || !hash_equals((string) ($order['order_no'] ?? ''), $ref)) {
+        return 'platba patří k jiné objednávce (' . ($ref !== '' ? $ref : '—') . ')';
+    }
+    $wantCur = stripe_shop_currency();
+    $want    = (int) round(((float) ($order['total_kc'] ?? 0)) * 100);
+    // Adaptive Pricing (zákazník platí ve své měně): u API verzí před 2025-03-31 jsou amount_total/currency
+    //   v měně zákazníka a PŮVODNÍ částka v Kč v currency_conversion → porovnej tu původní
+    $conv = $session['currency_conversion'] ?? null;
+    if (is_array($conv) && !empty($conv['source_currency'])) {
+        $gotCur = strtolower((string) $conv['source_currency']);
+        $got    = isset($conv['amount_total']) ? (int) $conv['amount_total'] : -1;
+    } else {
+        $gotCur = strtolower((string) ($session['currency'] ?? ''));
+        $got    = isset($session['amount_total']) ? (int) $session['amount_total'] : -1;
+    }
+    if ($gotCur !== $wantCur || $got !== $want) {
+        return "zaplaceno {$got} {$gotCur} (v setinách), objednávka {$want} {$wantCur}";
+    }
+    return null;
+}
+
+/**
+ * 🔒 v3.0.650 — prodej licencí je v Kč (total_kc) → Stripe účtuje VŽDY v CZK. Dřív bral měnu z nastavení
+ *   stripe_currency: při EUR by 12 990 Kč naúčtoval 12 990 € (bez převodu) a kontrola měny by to pustila.
+ */
+function stripe_shop_currency(): string { return 'czk'; }
+
+/**
  * Vytvoří Stripe Checkout Session.
  *
  * @return array ['ok' => bool, 'session_url' => string|null, 'session_id' => string|null, ...]
@@ -106,7 +142,7 @@ function stripe_create_checkout(array $order): array {
     if ($cfg['stripe_enabled'] !== '1') {
         return ['ok' => false, 'error' => 'stripe_disabled'];
     }
-    $currency = strtolower($cfg['stripe_currency'] ?: 'czk');
+    $currency = stripe_shop_currency();   // v3.0.650 — vždy Kč (dřív z nastavení, bez převodu částky)
     $amountCents = (int) round(((float) $order['amount_kc']) * 100);
 
     // 🆕 v2.4 — automatické payment methods (Stripe sám aktivuje Apple Pay + Google Pay
@@ -132,7 +168,9 @@ function stripe_create_checkout(array $order): array {
         'metadata[order_no]'         => $order['order_no'] ?? '',
         // 🆕 v2.4 — Payment Request branding hints
         'payment_method_options[card][request_three_d_secure]' => 'automatic',
-        'allow_promotion_codes'      => 'true',
+        // 🔒 v3.0.650 — slevy řeší NAŠE kupony na serveru (shop_buy → total_kc); slevový kód Stripe by
+        //   zaplacenou částku snížil mimo objednávku a ověření částky (stripe_session_mismatch) by ji odmítlo.
+        'allow_promotion_codes'      => 'false',
         'billing_address_collection' => 'auto',
     ];
 
@@ -160,7 +198,7 @@ function stripe_create_payment_intent(array $order): array {
     if ($cfg['stripe_enabled'] !== '1') {
         return ['ok' => false, 'error' => 'stripe_disabled'];
     }
-    $currency = strtolower($cfg['stripe_currency'] ?: 'czk');
+    $currency = stripe_shop_currency();   // v3.0.650 — vždy Kč (dřív z nastavení, bez převodu částky)
     $amountCents = (int) round(((float) $order['amount_kc']) * 100);
 
     $params = [

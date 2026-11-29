@@ -8,6 +8,9 @@
  *
  * Používají: api/shop_buy.php (objednávka), my/index.php (prodloužení), checkout.html (stejné
  * pravidlo v JS — `freePackageKey`). Cena z klienta se NIKDY nebere (dřív šel total_kc podvrhnout).
+ *
+ * v3.0.650 — i VYSTAVENÍ licence po platbě: shop_claim_paid() + shop_issue_licence() pro všechny
+ * 4 cesty (gopay_callback, stripe_webhook, stripe_session_verify, vendor/shop.php). Koupě = navždy.
  */
 
 /**
@@ -32,6 +35,9 @@ function shop_apply_free_package(array $items): array {
         'free_key' => $freeKey,
         'free_kc'  => round($freeKc, 2),
         'total'    => round(max(0.0, $subtotal - $freeKc), 2),
+        // v3.0.650 — vydaný klíč obsahuje core VŽDY → košík bez core shop_buy odmítne
+        //   (jinak by šel core navždy koupit za cenu add-onu podvrženým požadavkem)
+        'has_core' => $hasCore,
     ];
 }
 
@@ -50,7 +56,7 @@ function shop_price_cart(PDO $pdo, array $keys, int $rentalMonths): array {
         fn($k) => strtolower(trim((string) $k)), $keys))));
     // v3.0.588 — catering (v Lahůdkách) a sezona (zdarma) se samostatně neprodávají
     $keys = array_values(array_diff($keys, ['catering', 'sezona']));
-    if (!$keys) return ['subtotal' => 0.0, 'free_key' => null, 'free_kc' => 0.0, 'total' => 0.0, 'packages' => []];
+    if (!$keys) return ['subtotal' => 0.0, 'free_key' => null, 'free_kc' => 0.0, 'total' => 0.0, 'has_core' => false, 'packages' => []];
 
     $in = implode(',', array_fill(0, count($keys), '?'));
     $st = $pdo->prepare("SELECT `key`, is_core, price_kc, price_month_kc FROM vendor_packages
@@ -83,21 +89,103 @@ function shop_pricing_ensure_cols(PDO $pdo): void {
 }
 
 /**
- * Po vygenerování licence z objednávky (volají VŠECHNY cesty vystavení):
- *   • KOUPĚ (rental_months=0) = licence NAVŽDY → expires_at NULL (core i všechny koupené balíčky;
- *     od v3.0.648 — dřív roční). Updaty zdarma 12 měsíců řeší obchodní podmínky, ne expirace.
- *   • PRONÁJEM = expirace zůstává (platí jen zaplacené období).
- *   • free_package (balíček zdarma ke core) se uloží na licenci (prodloužení pronájmu ho neúčtuje).
+ * 🔒 v3.0.650 — atomicky „zabere" objednávku při přijetí platby (cokoli kromě 'paid' → 'paid').
+ *   true dostane JEN volání, které stav opravdu přepnulo. Souběžná notifikace téže platby
+ *   (GoPay posílá notifikaci na každou změnu, Stripe smí event doručit víckrát) dostane false
+ *   a nevystaví druhou licenci (od v3.0.648 by obě platily navždy).
  */
-function shop_licence_apply_free(PDO $pdo, int $licenseId, array $order): void {
-    if ($licenseId <= 0) return;
-    shop_pricing_ensure_cols($pdo);
+function shop_claim_paid(PDO $pdo, int $orderId, ?string $paymentId = null): bool {
+    // Jen z NEvyřízených stavů: 'refunded' se znovu nezabere (Stripe session zůstává po vrácení
+    //   „paid" → opakovaný webhook / návrat na děkovnou stránku by jinak vystavil novou licenci).
+    $sql = "UPDATE vendor_shop_orders SET payment_status = 'paid', paid_at = NOW()"
+         . ($paymentId !== null ? ', payment_id = :pid' : '')
+         . " WHERE id = :id AND payment_status IN ('pending', 'failed', 'cancelled')";
+    $par = ['id' => $orderId];
+    if ($paymentId !== null) $par['pid'] = $paymentId;
+    $st = $pdo->prepare($sql);
+    $st->execute($par);
+    return $st->rowCount() === 1;
+}
+
+/**
+ * 🔒 v3.0.650 — dá se objednávka zaplatit? null = ano, jinak kód důvodu (pro JSON chybu brány):
+ *   'already_paid' | 'refunded' | 'renewal_not_needed' = prodloužení licence, která platí navždy
+ *   (bez data), je odvolaná nebo neexistuje — platba by nic neprodloužila (stejné pravidlo jako
+ *   vendor_apply_renewal a portál my_renewal_unneeded). Volají gopay_init / stripe_init / stripe_payment_intent.
+ */
+function shop_order_unpayable(PDO $pdo, array $order): ?string {
+    $st = (string) ($order['payment_status'] ?? '');
+    if ($st === 'paid')     return 'already_paid';
+    if ($st === 'refunded') return 'refunded';
+    $rid = (int) ($order['renew_license_id'] ?? 0);
+    if ($rid > 0) {
+        $q = $pdo->prepare("SELECT status, expires_at FROM vendor_licenses WHERE id = :id");
+        $q->execute(['id' => $rid]);
+        $l = $q->fetch(PDO::FETCH_ASSOC);
+        if (!$l || $l['status'] === 'revoked' || $l['expires_at'] === null) return 'renewal_not_needed';
+    }
+    return null;
+}
+
+/**
+ * 🔑 v3.0.650 — vystaví licenci pro ZAPLACENOU objednávku. Jediné místo pro všechny cesty
+ *   (GoPay callback, Stripe webhook, Stripe ověření po návratu, vendor „Vygenerovat licenci"):
+ *   • KOUPĚ (rental_months = 0) = licence NAVŽDY → expires_at NULL rovnou při vložení
+ *     (dřív +1 rok a teprve pak přepis — když přepis selhal, zůstala licence roční);
+ *   • PRONÁJEM (rental_months > 0) → rental = 1, platí do dnes + N měsíců (Stripe cesty dřív
+ *     pronájem ignorovaly → vznikla roční licence bez hard-locku);
+ *   • balíček zdarma ke core se uloží na licenci (prodloužení pronájmu ho pak neúčtuje);
+ *   • objednávka se sváže s licencí (license_id, license_key).
+ * Prodloužení (renew_license_id) sem NEPATŘÍ — to řeší vendor_apply_renewal(); tady výjimka.
+ * Potřebuje license_generate_with_packages() z vendor/_license.php. Vrací ['id' => int, 'key' => string].
+ */
+function shop_issue_licence(PDO $pdo, array $order, string $note, ?int $issuedById = null): array {
+    if ((int) ($order['renew_license_id'] ?? 0) > 0) {
+        throw new RuntimeException('Objednávka ' . ($order['order_no'] ?? '') . ' je prodloužení — nová licence se nevystavuje.');
+    }
+    // jedna objednávka = jedna licence (i když volající drží starší kopii řádku)
+    $has = $pdo->prepare("SELECT license_id FROM vendor_shop_orders WHERE id = :id");
+    $has->execute(['id' => $order['id']]);
+    if ((int) $has->fetchColumn() > 0) {
+        throw new RuntimeException('Objednávka ' . ($order['order_no'] ?? '') . ' už licenci má.');
+    }
+    $packages = json_decode($order['packages_json'] ?? '[]', true) ?: [];
+    $packages = array_values(array_filter($packages, fn($k) => $k !== 'core'));  // core je v klíči vždy
+    $key = license_generate_with_packages($packages);
+
+    $months   = (int) ($order['rental_months'] ?? 0);
+    $isRental = $months > 0;
+    $pdo->prepare("
+        INSERT INTO vendor_licenses
+          (license_key, customer_name, customer_company, customer_email, customer_phone,
+           install_url, note, expires_at, status, price_kc, paid, issued_by_id, rental)
+        VALUES (:k, :n, :c, :e, :p, :u, :note, :exp, 'active', :pr, 1, :uid, :rt)
+    ")->execute([
+        'k'    => $key,
+        'n'    => $order['customer_name'],
+        'c'    => $order['customer_company'] ?? null,
+        'e'    => $order['customer_email'],
+        'p'    => $order['customer_phone'] ?? null,
+        'u'    => $order['install_url'] ?? null,
+        'note' => ($isRental ? "Pronájem {$months} měs. · " : '') . $note,
+        'exp'  => $isRental ? date('Y-m-d', strtotime("+{$months} months")) : null,
+        'pr'   => $order['total_kc'],
+        'uid'  => $issuedById,
+        'rt'   => $isRental ? 1 : 0,
+    ]);
+    $licenseId = (int) $pdo->lastInsertId();
+
+    // 🎁 balíček zdarma ke core → na licenci (best-effort: sloupec přidává runtime migrace)
     $free = strtolower(trim((string) ($order['free_package'] ?? '')));
-    $perpetual = ((int) ($order['rental_months'] ?? 0)) === 0 && ($order['tier'] ?? '') !== 'renewal';
-    $set = [];
-    $par = ['id' => $licenseId];
-    if ($free !== '') { $set[] = 'free_package = :f'; $par['f'] = $free; }
-    if ($perpetual)   { $set[] = 'expires_at = NULL'; }
-    if (!$set) return;
-    $pdo->prepare("UPDATE vendor_licenses SET " . implode(', ', $set) . " WHERE id = :id")->execute($par);
+    if ($free !== '') {
+        try {
+            shop_pricing_ensure_cols($pdo);
+            $pdo->prepare("UPDATE vendor_licenses SET free_package = :f WHERE id = :id")
+                ->execute(['f' => $free, 'id' => $licenseId]);
+        } catch (Throwable $e) { error_log('shop_issue_licence free_package: ' . $e->getMessage()); }
+    }
+
+    $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, license_key = :lk WHERE id = :id")
+        ->execute(['lid' => $licenseId, 'lk' => $key, 'id' => $order['id']]);
+    return ['id' => $licenseId, 'key' => $key];
 }

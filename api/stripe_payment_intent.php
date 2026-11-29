@@ -54,8 +54,10 @@ try {
         echo json_encode(['ok' => false, 'error' => 'order_not_found']);
         exit;
     }
-    if ($order['payment_status'] === 'paid') {
-        echo json_encode(['ok' => false, 'error' => 'already_paid']);
+    // 🔒 v3.0.650 — zaplacená/vrácená objednávka nebo prodloužení licence, která platí navždy / je odvolaná
+    require_once __DIR__ . '/_shop_pricing_lib.php';
+    if ($why = shop_order_unpayable($pdo, $order)) {
+        echo json_encode(['ok' => false, 'error' => $why]);
         exit;
     }
 
