@@ -115,7 +115,10 @@ function license_state_save(array $state): void {
  * 🛠️ v3.0.437 — Je aktuální host vývojový (localhost / privátní síť)?
  * Dev stroj NIKDY není reálný zákazník → nemá smysl ho anti-pirát gate-ovat.
  * Bezpečné: produkce běží na veřejné doméně; útočník servírující reálným uživatelům
- * nemůže být na localhostu. Používá se pro výjimku ze zámku i heartbeatu.
+ * nemůže být na localhostu. Používá se pro výjimku ze zámku za pirátství/odvolání.
+ * 🆕 v3.0.652 — heartbeat z dev hostu se POSÍLÁ, ale jen kvůli platnosti licence (dev:1, bez otisku,
+ *   viz license_heartbeat.php) → vypršelý pronájem se zamkne i na LAN a staré datum se smaže.
+ *   Stejnou adresu pozná i dodavatel (vendor_hb_is_dev_host ve vendor/heartbeat.php) — měnit OBĚ.
  */
 function license_is_dev_host(): bool {
     $host = strtolower($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? '');

@@ -23,6 +23,8 @@
  *   - klíč je revoked / expired ALE customer ho používá → pirate (revoked_used / expired_used)
  *   - klíč existuje, ALE host nesedí s předchozími heartbeaty → pirate (key_reuse)
  *   - jinak → legit: update vendor_licenses.last_seen_* a vlož do vendor_license_heartbeats
+ *   - 🆕 v3.0.652 dev:1 z lokální / LAN adresy → JEN platnost licence (vendor_hb_dev_reply):
+ *     bez vazby na otisk, bez pirátské kontroly, vendor_licenses beze změny
  *
  * Response:
  *   { "status": "ok" | "pirate", "license_status": "active|expired|revoked|unknown",
@@ -44,6 +46,89 @@ function vendor_hb_expires($licenseRow) {
     if (!$licenseRow) return null;
     $exp = $licenseRow['expires_at'] ?? null;
     return ($exp === null || $exp === '') ? '' : (string) $exp;
+}
+
+/**
+ * 🆕 v3.0.652 — LOKÁLNÍ / LAN adresa instalace (localhost, 127.x, ::1, 10.x, 192.168.x, 172.16–31.x,
+ *   *.local / *.lan / *.test / *.localhost). Zrcadlo klientského license_is_dev_host()
+ *   (api/_license_enforce.php), ale nad UŽ normalizovaným install_host (IPv6 bez [], případně s :portem).
+ */
+function vendor_hb_is_dev_host(string $host): bool {
+    $host = strtolower(trim($host));
+    if (preg_match('/^::1(:\d+)?$/', $host)) return true;      // IPv6 loopback (normalizace zahodila [])
+    $host = preg_replace('/:\d+$/', '', $host);                 // port
+    if ($host === '') return false;
+    if ($host === 'localhost' || $host === '127.0.0.1') return true;
+    if (preg_match('/(\.local|\.test|\.localhost|\.lan)$/', $host)) return true;
+    if (preg_match('/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/', $host)) return true;
+    return false;
+}
+
+/**
+ * 🆕 v3.0.652 — odpověď na heartbeat z LOKÁLNÍ / LAN instalace (klient ≥ 3.0.652 posílá dev:1, bez otisku).
+ *   Jen PLATNOST licence: datum (vendor_hb_expires), pronájem, balíček zdarma, výzva k novému klíči.
+ *   Žádná vazba na otisk ani adresu, žádný záznam mezi piráty a vendor_licenses se NEMĚNÍ:
+ *   last_seen_host / install_url / otisk patří veřejné instalaci a čte je kontrola key_reuse níž.
+ *   Proč bez vazby: stejná LAN instalace se otevírá přes víc adres (localhost / 192.168.x / název.local)
+ *   a hybrid jede se stejným klíčem i v cloudu → vazba by zamykala legitimní provoz.
+ *   Neznámý / neplatný klíč → odpověď BEZ expires_at (klient si nechá, co měl).
+ *   $hb = ['install_url', 'install_host', 'app_version', 'php_version', 'ip'] — jen pro záznam heartbeatu.
+ */
+function vendor_hb_dev_reply(PDO $pdo, string $key, array $hb): array {
+    $reply = ['status' => 'ok', 'dev' => 1, 'license_status' => 'unknown', 'reason' => null,
+              'message' => 'Lokální instalace — ověřena jen platnost licence.'];
+    if ($key === '' || !license_format_valid($key) || !license_valid($key)) {
+        $reply['reason'] = $key === '' ? 'no_key' : 'invalid_format';
+        return $reply;
+    }
+    $st = $pdo->prepare("SELECT * FROM vendor_licenses WHERE license_key = :k LIMIT 1");
+    $st->execute(['k' => $key]);
+    $row = $st->fetch() ?: null;
+    $superseded = false;
+    if (!$row) {
+        // starý klíč po reissue (v3.0.644) — v lhůtě patří ke své licenci, po ní je neznámý
+        try {
+            $sh = $pdo->prepare("SELECT license_id, DATEDIFF(NOW(), superseded_at) AS dni FROM vendor_license_key_history
+                                 WHERE license_key = :k ORDER BY superseded_at DESC LIMIT 1");
+            $sh->execute(['k' => $key]);
+            $h = $sh->fetch() ?: null;
+            if ($h && (int) $h['dni'] <= SUPERSEDED_GRACE_DAYS) {
+                $sl = $pdo->prepare("SELECT * FROM vendor_licenses WHERE id = :id LIMIT 1");
+                $sl->execute(['id' => $h['license_id']]);
+                $row = $sl->fetch() ?: null;
+                $superseded = $row !== null;
+            }
+        } catch (Throwable $e) { /* tabulka historie klíčů ještě neexistuje */ }
+    }
+    if (!$row) {
+        $reply['reason'] = 'unknown_key';
+        return $reply;
+    }
+    // Odvolaná / zamčená licence: výzva k novému klíči nedává smysl (i nový klíč je odvolaný).
+    //   Zámek za odvolání se na LAN neprovádí (jako dřív) — klient jen uloží platnost.
+    $revoked = ($row['status'] ?? '') === 'revoked'
+        || in_array($row['lock_state'] ?? 'active', ['locked', 'revoked'], true);
+    if ($revoked) $superseded = false;
+    try {
+        // jen rolling záznam (30 dní); vendor_licenses.last_seen_* se NEpřepisuje (viz výše)
+        $pdo->prepare("INSERT INTO vendor_license_heartbeats (license_id, license_key, install_url, install_host, app_version, php_version, ip)
+                       VALUES (:lid, :lk, :url, :host, :av, :pv, :ip)")
+            ->execute(['lid' => $row['id'], 'lk' => $key, 'url' => (string) ($hb['install_url'] ?? ''),
+                       'host' => (string) ($hb['install_host'] ?? ''), 'av' => ($hb['app_version'] ?? '') ?: null,
+                       'pv' => ($hb['php_version'] ?? '') ?: null, 'ip' => $hb['ip'] ?? null]);
+    } catch (Throwable $e) { /* záznam nesmí shodit odpověď */ }
+    return [
+        'status'         => $superseded ? 'superseded' : 'ok',
+        'dev'            => 1,
+        'license_status' => ($row['status'] ?? '') ?: 'unknown',
+        'reason'         => $superseded ? 'key_superseded' : null,
+        'message'        => $superseded
+            ? 'Dodavatel vydal pro tuto licenci nový klíč (změna balíčků). Vložte ho v Nastavení → Balíčky → Aktualizovat klíč.'
+            : $reply['message'],
+        'expires_at'     => vendor_hb_expires($row),
+        'free_package'   => $row['free_package'] ?? null,
+        'rental'         => !empty($row['rental']) ? 1 : 0,
+    ];
 }
 
 // 🐛 v3.0.644 — jak dlouho po reissue se starý klíč ještě přijímá (jen z původní instalace)
@@ -93,6 +178,17 @@ if ($installHost === '') {
 
 try {
     $pdo = vendor_db();
+
+    // 🆕 v3.0.652 — lokální / LAN instalace (klient ≥ 3.0.652 posílá dev:1 bez otisku): jen platnost
+    //   licence, žádná vazba na instalaci ani pirátská kontrola (viz vendor_hb_dev_reply). Příznak platí
+    //   jen u opravdu lokální adresy — veřejná doména jde vždy plnou kontrolou níž.
+    if (!empty($data['dev']) && vendor_hb_is_dev_host($installHost)) {
+        echo json_encode(vendor_hb_dev_reply($pdo, $key, [
+            'install_url' => $installUrl, 'install_host' => $installHost,
+            'app_version' => $appVersion, 'php_version' => $phpVersion, 'ip' => $ip,
+        ]), JSON_UNESCAPED_UNICODE);
+        exit;
+    }
 
     // ─── Klasifikace ─────────────────────────────────────────────
     $reason = null;       // pokud pirate → důvod

@@ -53,14 +53,21 @@ if (($ctx['role'] ?? '') !== 'admin') {
     }
 }
 
-// 🛠️ v3.0.437 — DEV/localhost: NEPOSÍLEJ heartbeat na vendor. Jinak vendor flagne dev stroj
-// jako pirát (host mismatch demo klíče ↔ localhost) a znečistí pirate detekci reálného klíče.
-if (license_is_dev_host()) {
-    echo json_encode(['ok' => true, 'dev' => true, 'state' => 'active',
-        'message' => 'Dev/localhost — heartbeat přeskočen (bez anti-pirát kontroly).',
-        'full_lock' => (bool) (license_validity()['full_lock'] ?? false), 'enforce_ok' => true]);
-    exit;
-}
+// 🆕 v3.0.652 — LOKÁLNÍ / LAN instalace (license_is_dev_host: localhost, 127.x, 10.x, 192.168.x,
+//   172.16–31.x, *.local / *.lan / *.test): heartbeat se POSÍLÁ, ale jen kvůli PLATNOSTI licence
+//   (datum, pronájem, balíček zdarma, výzva k novému klíči). Příznak dev, BEZ otisku instalace a bez
+//   e-mailů/statistik → dodavatel nic neváže na instalaci (stejná LAN instalace má víc adres: localhost /
+//   192.168.x / název.local; hybrid jede se stejným klíčem i v cloudu) a nehlídá pirátství.
+//   Pirátství ani odvolání dev host dál NEzamyká (license_enforce_check), vypršelý pronájem ANO
+//   (license_validity). v3.0.437–3.0.651 se z dev hostu neposílalo vůbec → pronájem se na LAN nikdy
+//   nezamkl a dřív uložené datum se nikdy nesmazalo. Starší dodavatel (bez dev větve) bez otisku
+//   nepočítá neshody → nic nezamkne.
+$devHost = license_is_dev_host();
+
+// 🆕 v3.0.652 — session už nepotřebujeme → uvolni její zámek HNED. Volání dodavatele trvá až 10 s
+//   (timeout) a souborová session by po tu dobu blokovala ostatní požadavky téhož admina — teď nově
+//   i na LAN bez internetu, kde se dřív heartbeat vůbec neposílal.
+session_write_close();
 
 // Vendor URL (kam posíláme heartbeat) — konfigurabilní pro test, default production
 $vendorUrl = defined('APPEK_VENDOR_HEARTBEAT_URL')
@@ -80,39 +87,47 @@ try {
     $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
     $installUrl = $scheme . '://' . $host;
 
-    $b2bCount    = null;
-    $ordersCount = null;
-    $daysSince   = null;
-
-    try { $b2bCount    = (int) $pdo->query("SELECT COUNT(*) FROM odberatele WHERE login_email IS NOT NULL AND login_email <> ''")->fetchColumn(); } catch (Throwable $e) {}
-    try { $ordersCount = (int) $pdo->query("SELECT COUNT(*) FROM objednavky")->fetchColumn(); } catch (Throwable $e) {}
-    try {
-        $firstOrder = $pdo->query("SELECT MIN(DATE(vytvoreno)) FROM objednavky")->fetchColumn();
-        if ($firstOrder) {
-            $daysSince = (int) ((time() - strtotime($firstOrder)) / 86400);
-        }
-    } catch (Throwable $e) {}
-
     $payload = [
         'license_key'        => $licenseKey,
         'install_url'        => $installUrl,
         'install_host'       => preg_replace('/^www\./', '', strtolower($host)),
         'app_version'        => $appVersion,
         'php_version'        => $phpVersion,
-        'b2b_count'          => $b2bCount,
-        'orders_count'       => $ordersCount,
-        'days_since_install' => $daysSince,
-        'admin_email'        => $ctx['email'] ?? '',
-        'admin_emails'       => (function () {
-            // 🆕 Fáze 1A — všechny admin e-maily (pro centrální login mobilní appky / vendor resolve)
-            try {
-                $rows = db()->query("SELECT email FROM admin_users WHERE email IS NOT NULL AND email != ''")->fetchAll(PDO::FETCH_COLUMN);
-                return array_values(array_unique(array_map('strtolower', array_map('trim', $rows))));
-            } catch (Throwable $e) { return []; }
-        })(),
-        // 🆕 v2.6.1 — Anti-piracy install fingerprint (HMAC unikátní per install)
-        'install_fingerprint' => license_install_fingerprint(),
     ];
+
+    if ($devHost) {
+        // 🆕 v3.0.652 — lokální / LAN: jen platnost licence (bez otisku, e-mailů a statistik, viz výše)
+        $payload['dev'] = 1;
+    } else {
+        $b2bCount    = null;
+        $ordersCount = null;
+        $daysSince   = null;
+
+        try { $b2bCount    = (int) $pdo->query("SELECT COUNT(*) FROM odberatele WHERE login_email IS NOT NULL AND login_email <> ''")->fetchColumn(); } catch (Throwable $e) {}
+        try { $ordersCount = (int) $pdo->query("SELECT COUNT(*) FROM objednavky")->fetchColumn(); } catch (Throwable $e) {}
+        try {
+            $firstOrder = $pdo->query("SELECT MIN(DATE(vytvoreno)) FROM objednavky")->fetchColumn();
+            if ($firstOrder) {
+                $daysSince = (int) ((time() - strtotime($firstOrder)) / 86400);
+            }
+        } catch (Throwable $e) {}
+
+        $payload += [
+            'b2b_count'          => $b2bCount,
+            'orders_count'       => $ordersCount,
+            'days_since_install' => $daysSince,
+            'admin_email'        => $ctx['email'] ?? '',
+            'admin_emails'       => (function () {
+                // 🆕 Fáze 1A — všechny admin e-maily (pro centrální login mobilní appky / vendor resolve)
+                try {
+                    $rows = db()->query("SELECT email FROM admin_users WHERE email IS NOT NULL AND email != ''")->fetchAll(PDO::FETCH_COLUMN);
+                    return array_values(array_unique(array_map('strtolower', array_map('trim', $rows))));
+                } catch (Throwable $e) { return []; }
+            })(),
+            // 🆕 v2.6.1 — Anti-piracy install fingerprint (HMAC unikátní per install)
+            'install_fingerprint' => license_install_fingerprint(),
+        ];
+    }
 
     // ─── HTTP POST → vendor ───────────────────────────────────────
     $ch = curl_init($vendorUrl);
@@ -152,7 +167,10 @@ try {
     // 🐛 v3.0.644 — 'superseded' = starý klíč po reissue (dodavatel vydal nový s jinými balíčky).
     //   NENÍ pirátství → žádný flag ani zámek, jen výzva k vložení nového klíče (key_superseded ve stavu).
     $superseded = (($vendorReply['status'] ?? '') === 'superseded');
-    if (($vendorReply['status'] ?? '') === 'pirate') {
+    // 🆕 v3.0.652 — lokální / LAN instalace se za pirátství NEzamyká a nedostane pirátský příznak.
+    //   (Dodavatel ≥ 3.0.652 jí 'pirate' ani nepošle; starší by mohl kvůli adrese → ignorovat.)
+    $pirate = (($vendorReply['status'] ?? '') === 'pirate') && !$devHost;
+    if ($pirate) {
         $flagData = [
             'reason'   => $vendorReply['reason'] ?? 'unknown',
             'message'  => $vendorReply['message'] ?? '',
@@ -181,7 +199,7 @@ try {
     //   (dočasná doména *.hostingersite.com, migrace serveru, přejmenovaná DB…) = jen klientský
     //   overlay/varování, pokladna a API jedou dál.
     $hard = 0;
-    if (($vendorReply['status'] ?? '') === 'pirate') {
+    if ($pirate) {
         $reason = $vendorReply['reason'] ?? '';
         if ($reason === 'revoked_used' || $reason === 'unknown_key' || !empty($vendorReply['vendor_lock'])) $hard = 1;
         if ($reason === 'expired_used') {
@@ -229,7 +247,9 @@ try {
     @file_put_contents(__DIR__ . '/.heartbeat-last', date('c'));
 
     echo json_encode([
-        'status'      => $vendorReply['status'] ?? 'ok',
+        // 🆕 v3.0.652 — na lokální / LAN instalaci se pirátská odpověď (jen starší dodavatel) nehlásí
+        'status'      => (!$pirate && ($vendorReply['status'] ?? '') === 'pirate') ? 'ok' : ($vendorReply['status'] ?? 'ok'),
+        'dev'         => $devHost,
         'license_status' => $vendorReply['license_status'] ?? null,
         'reason'      => $vendorReply['reason'] ?? null,
         'message'     => $vendorReply['message'] ?? '',

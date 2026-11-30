@@ -24,8 +24,15 @@ if (!$ctx || ($ctx['role'] ?? '') !== 'admin') {
 // 🛠️ v3.0.437 — DEV/localhost: nikdy nehlásit pirát (i kdyby zbyl starý .pirate-flag).
 require_once __DIR__ . '/_license_enforce.php';
 if (function_exists('license_is_dev_host') && license_is_dev_host()) {
-    echo json_encode(['pirate_flag' => false, 'last_heartbeat' => null, 'reason' => null,
-        'message' => null, 'license_status' => 'active', 'dev' => true], JSON_UNESCAPED_UNICODE);
+    $devResp = ['pirate_flag' => false, 'last_heartbeat' => null, 'reason' => null,
+        'message' => null, 'license_status' => 'active', 'dev' => true];
+    // 🆕 v3.0.652 — heartbeat jde i z LAN (jen platnost) → čas posledního + výzva k novému klíči po reissue
+    $lastHb = __DIR__ . '/.heartbeat-last';
+    if (file_exists($lastHb)) $devResp['last_heartbeat'] = trim((string) @file_get_contents($lastHb));
+    try {
+        if (!empty(license_state_load()['key_superseded'])) $devResp['key_superseded'] = true;
+    } catch (Throwable $e) { /* ignore */ }
+    echo json_encode($devResp, JSON_UNESCAPED_UNICODE);
     exit;
 }
 
