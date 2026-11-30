@@ -8,7 +8,9 @@
  *   3. Frontend zavolá Stripe.js elements.create('paymentRequestButton', ...)
  *   4. Zákazník klikne Apple Pay / G Pay → 1-tap autorizace
  *   5. Stripe.js confirmPaymentIntent(client_secret) → success
- *   6. Stripe webhook (stejný jako Checkout flow) potvrdí v DB
+ *   6. Stripe webhook `payment_intent.succeeded` (podle metadata[order_no]) potvrdí v DB a vystaví licenci
+ *      — v3.0.651; dřív webhook znal jen Checkout Session → zaplaceno, ale licence nepřišla.
+ *      Ve Stripe musí webhook tuhle událost odebírat (nápověda ve vendor/settings.php).
  *
  * Endpoint je veřejný — order_no je dostatečná identifikace (orphan order není problém).
  */

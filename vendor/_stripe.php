@@ -127,6 +127,28 @@ function stripe_session_mismatch(array $session, array $order): ?string {
 }
 
 /**
+ * 🔒 v3.0.651 — sedí zaplacený PaymentIntent (Apple Pay / Google Pay z checkout.html, viz
+ *   stripe_create_payment_intent) s objednávkou? Obdoba stripe_session_mismatch:
+ *   • PaymentIntent patří k TÉTO objednávce: metadata.order_no == order_no;
+ *   • SKUTEČNĚ přijatá částka (amount_received, ne požadovaná amount) == total_kc v haléřích a měna CZK.
+ * Vrací null = sedí, jinak popis rozdílu (do logu / upozornění dodavateli).
+ */
+function stripe_intent_mismatch(array $pi, array $order): ?string {
+    $ref = (string) ($pi['metadata']['order_no'] ?? '');
+    if ($ref === '' || !hash_equals((string) ($order['order_no'] ?? ''), $ref)) {
+        return 'platba patří k jiné objednávce (' . ($ref !== '' ? $ref : '—') . ')';
+    }
+    $wantCur = stripe_shop_currency();
+    $want    = (int) round(((float) ($order['total_kc'] ?? 0)) * 100);
+    $gotCur  = strtolower((string) ($pi['currency'] ?? ''));
+    $got     = isset($pi['amount_received']) ? (int) $pi['amount_received'] : -1;
+    if ($gotCur !== $wantCur || $got !== $want) {
+        return "zaplaceno {$got} {$gotCur} (v setinách), objednávka {$want} {$wantCur}";
+    }
+    return null;
+}
+
+/**
  * 🔒 v3.0.650 — prodej licencí je v Kč (total_kc) → Stripe účtuje VŽDY v CZK. Dřív bral měnu z nastavení
  *   stripe_currency: při EUR by 12 990 Kč naúčtoval 12 990 € (bez převodu) a kontrola měny by to pustila.
  */
@@ -192,6 +214,8 @@ function stripe_create_checkout(array $order): array {
  *
  * Použití: na frontend stránce /checkout.html → button "Apple Pay / G Pay"
  * (Stripe Elements PRB) → klient získá payment_method.id → POST sem → confirm.
+ * Zaplacení potvrdí webhook `payment_intent.succeeded` podle metadata[order_no]
+ * (api/_stripe_webhook_lib.php, v3.0.651 — dřív ho webhook ignoroval → zaplaceno bez licence).
  */
 function stripe_create_payment_intent(array $order): array {
     $cfg = stripe_settings();
