@@ -575,7 +575,15 @@ $hasBank = !empty($biz['business_bank_account']) || !empty($biz['business_bank_i
             </td>
             <td style="text-align:right;white-space:nowrap">
               <a href="faktury.php?edit=<?= (int)$r['id'] ?>" class="btn-master secondary" style="padding:6px 10px;font-size:12px" title="Upravit fakturu">✏️ Upravit</a>
-              <a href="faktury.php?view=<?= (int)$r['id'] ?>" class="btn-master secondary" style="padding:6px 12px;font-size:12px">Otevřít</a>
+              <a href="faktury.php?view=<?= (int)$r['id'] ?>" class="btn-master secondary" style="padding:6px 10px;font-size:12px" title="Otevřít náhled">Otevřít</a>
+              <a href="faktury.php?pdf=<?= (int)$r['id'] ?>&dl=1" class="btn-master secondary" style="padding:6px 10px;font-size:12px" title="Stáhnout PDF">⬇️ PDF</a>
+              <?php if (!empty($r['klient_email']) && $r['stav'] !== 'storno'): ?>
+                <form method="post" action="faktury.php?action=send" style="display:inline"
+                      onsubmit="return confirm('Odeslat fakturu <?= htmlspecialchars($r['cislo'], ENT_QUOTES) ?> e-mailem na <?= htmlspecialchars($r['klient_email'], ENT_QUOTES) ?>?')">
+                  <?php vendor_csrf_field(); ?><input type="hidden" name="id" value="<?= (int)$r['id'] ?>">
+                  <button type="submit" class="btn-master secondary" style="padding:6px 10px;font-size:12px" title="Poslat e-mailem (PDF v příloze)">✉️ Poslat</button>
+                </form>
+              <?php endif; ?>
             </td>
           </tr>
         <?php endforeach; ?>
