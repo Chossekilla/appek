@@ -591,10 +591,6 @@
 
       <!-- PAY OPTIONS — v2.9.202: fallback pokud auto-redirect z form selhal -->
       <div class="pay-options" id="pay-options">
-        <div id="payment-request-container" style="display:none;margin-bottom:8px;grid-column:1/-1">
-          <div id="payment-request-button" style="min-height:50px"></div>
-          <div style="text-align:center;font-size:11px;color:#86868b;margin:6px 0">— nebo —</div>
-        </div>
         <button class="btn pay-card pay-primary" onclick="payByStripe()" data-i18n="pay_stripe">💳 Zaplatit kartou</button>
         <button class="btn pay-bank" onclick="showBankInfo()" data-i18n="pay_bank">🏦 Faktura + bankovní převod</button>
       </div>
@@ -1339,87 +1335,8 @@ async function submitOrder() {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-// =============================================================
-// 🍎 APPLE PAY / 🌐 GOOGLE PAY — Stripe Payment Request Button (v2.4)
-// =============================================================
-async function initStripePaymentRequest(order) {
-  // Lazy-load Stripe.js (jen pokud máme úspěch a budeme potřebovat)
-  if (!window.Stripe) {
-    await new Promise((resolve) => {
-      const s = document.createElement('script');
-      s.src = 'https://js.stripe.com/v3/';
-      s.onload = resolve;
-      s.onerror = resolve; // fail-soft — ostatní platby fungují
-      document.head.appendChild(s);
-    });
-  }
-  if (!window.Stripe) return; // Stripe.js se nepodařilo načíst
-
-  // Vyžaduj backend pro client_secret
-  let intent;
-  try {
-    const apis = ['/api/stripe_payment_intent.php', 'https://appek.cz/api/stripe_payment_intent.php'];
-    for (const url of apis) {
-      try {
-        const r = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ order_no: order.order_no }),
-        });
-        if (r.ok) { intent = await r.json(); break; }
-      } catch (e) { /* try next */ }
-    }
-  } catch (e) { /* fail-soft */ }
-  if (!intent || !intent.ok || !intent.client_secret || !intent.publishable_key) return;
-
-  const stripe = window.Stripe(intent.publishable_key);
-  const paymentRequest = stripe.paymentRequest({
-    country: intent.country || 'CZ',
-    currency: intent.currency || 'czk',
-    total: { label: intent.description || 'APPEK', amount: intent.amount },
-    requestPayerName: true,
-    requestPayerEmail: true,
-  });
-
-  // Check pokud zákazník má Apple Pay nebo Google Pay
-  const canMakePaymentResult = await paymentRequest.canMakePayment();
-  if (!canMakePaymentResult) return; // browser nepodporuje → schovej Payment Request UI
-
-  // Zobraz container
-  document.getElementById('payment-request-container').style.display = 'block';
-
-  const elements = stripe.elements();
-  const prButton = elements.create('paymentRequestButton', {
-    paymentRequest,
-    style: { paymentRequestButton: { type: 'default', theme: 'dark', height: '50px' } },
-  });
-  prButton.mount('#payment-request-button');
-
-  paymentRequest.on('paymentmethod', async (ev) => {
-    // Confirm PaymentIntent client-side bez další server round-tripu
-    const { paymentIntent, error: confirmError } = await stripe.confirmCardPayment(
-      intent.client_secret,
-      { payment_method: ev.paymentMethod.id },
-      { handleActions: false }
-    );
-    if (confirmError) {
-      ev.complete('fail');
-      alert('Platba selhala: ' + confirmError.message);
-      return;
-    }
-    ev.complete('success');
-    // Pokud vyžaduje 3DS, dokončí to confirmCardPayment ještě jednou
-    if (paymentIntent.status === 'requires_action') {
-      const { error: actionError } = await stripe.confirmCardPayment(intent.client_secret);
-      if (actionError) {
-        alert('Platba selhala při 3D Secure: ' + actionError.message);
-        return;
-      }
-    }
-    // Success → redirect na payment-done
-    window.location.href = '/payment-done.html?order=' + encodeURIComponent(order.order_no);
-  });
-}
+// 🍎 Apple Pay / 🌐 Google Pay nabízí Stripe přímo v Checkout (payByStripe → api/stripe_init.php).
+//   v3.0.654 — mrtvý Payment Request Button (initStripePaymentRequest, nikdo ho nevolal) odstraněn.
 
 // ─── Pay via GoPay ───
 async function payByGoPay() {

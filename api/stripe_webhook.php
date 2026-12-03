@@ -3,8 +3,9 @@
  * 💳 STRIPE WEBHOOK — Stripe sem POSTuje události; pravost ověřuje Stripe-Signature (HMAC SHA-256).
  *
  * URL: /api/stripe_webhook.php — ve Stripe (Developers → Webhooks) musí endpoint odebírat:
- *   checkout.session.completed, checkout.session.async_payment_succeeded  (platba přes přesměrování na Stripe)
- *   payment_intent.succeeded  (Apple Pay / Google Pay přímo na checkout.html, bez přesměrování)
+ *   checkout.session.completed, checkout.session.async_payment_succeeded
+ *   Platba jde vždy přes Stripe Checkout — i Apple Pay a Google Pay (Stripe je nabízí přímo v Checkout).
+ *   payment_intent.succeeded odebírat NENÍ potřeba (v3.0.654 — obsluha zůstává jen obranná, viz knihovna).
  *
  * Zaplaceno → označit objednávku + vystavit licenci (nebo prodloužit stávající) + e-mail.
  * Celá logika je v api/_stripe_webhook_lib.php (stripe_webhook_handle) — tady jen request a odpověď.
@@ -12,8 +13,10 @@
  * v3.0.650 — jen ZAPLACENÁ session (payment_status=paid; odložené metody přes async_payment_succeeded),
  *   ověření částky/měny/objednávky (stripe_session_mismatch), atomické zabrání objednávky,
  *   prodloužení přes vendor_apply_renewal a sdílené vystavení (koupě navždy, pronájem rental=1).
- * v3.0.651 — i payment_intent.succeeded (Apple Pay / Google Pay): dřív se ignoroval → zaplaceno, ale
- *   objednávka zůstala „pending" a licence nepřišla. Ověření stripe_intent_mismatch, pak stejný tok.
+ * v3.0.651 — i payment_intent.succeeded s metadata.order_no (PaymentIntent z Payment Request Buttonu, který
+ *   UI nikdy nevolalo — v3.0.654 vypnutý). Ověření stripe_intent_mismatch, pak stejný tok.
+ * v3.0.654 — zabrání + vystavení atomicky (selhání = 500 a Stripe zopakuje, dodavatel dostane upozornění),
+ *   dokončí i „zaplaceno bez licence"; jiná platba k hotové objednávce = upozornění dodavateli k vrácení.
  */
 
 // 🐛 v3.0.466 — NEnačítat api/_license.php: běží jen na master serveru (kde je vendor/),

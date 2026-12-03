@@ -2,35 +2,40 @@
 /**
  * 💳 STRIPE WEBHOOK — zpracování zaplacené platby (logika pro api/stripe_webhook.php).
  *
- * v3.0.651 — dvě cesty platby přes Stripe, JEDEN tok vystavení:
- *   • Checkout Session (přesměrování na Stripe, api/stripe_init.php):
- *       checkout.session.completed / checkout.session.async_payment_succeeded
- *   • PaymentIntent z Payment Request Button na checkout.html (Apple Pay / Google Pay bez přesměrování,
- *     api/stripe_payment_intent.php): payment_intent.succeeded s metadata.order_no.
- *     Dřív webhook tuhle událost ignoroval → zákazník zaplatil, objednávka zůstala „pending", licence nepřišla.
- * Obě cesty ověří, že platba patří k objednávce a sedí částka + měna (stripe_session_mismatch /
- * stripe_intent_mismatch), a pak jdou stejným tokem stripe_webhook_fulfil(): atomické zabrání objednávky →
- * prodloužení (vendor_apply_renewal) / vystavení licence (shop_issue_licence) → e-mail, audit, notifikace.
+ * Platba z eshopu jde přes Stripe Checkout (checkout.html → api/stripe_init.php → hostovaná stránka Stripe),
+ * a to i Apple Pay a Google Pay, které Stripe nabízí přímo v Checkout:
+ *   checkout.session.completed / checkout.session.async_payment_succeeded.
+ * v3.0.651 — umí i payment_intent.succeeded s metadata.order_no (PaymentIntent bez Checkout Session).
+ *   Zakládal ho jen Payment Request Button (api/stripe_payment_intent.php), který UI nikdy nevolalo;
+ *   v3.0.654 je vypnutý → větev zůstává jen obranná. Ve Stripe Dashboardu tuhle událost odebírat NENÍ potřeba.
+ *   PaymentIntent vzniklý z Checkout Session naši metadata nemá → ignoruje se (platbu vyřídí checkout.session.*).
+ *
+ * Tok: podpis → událost → objednávka → (hotová objednávka + JINÁ platba = upozornit dodavatele) → částka + měna
+ *   → shop_fulfil_order(): v3.0.654 zabrání i vystavení ATOMICKY, dokončí i „zaplaceno bez licence"
+ *   → shop_fulfil_notify() po COMMITu (GA4, e-mail, notifikace, audit).
+ * Selže-li vystavení, nezapíše se nic, dodavatel dostane upozornění (shop_fulfil_failure) a endpoint vrátí 500,
+ *   takže Stripe doručení zopakuje a objednávku dokončí. Dřív zůstala „paid" bez licence a opakování ji přeskočilo.
  *
  * Endpoint je jen tenký obal (čte tělo + Stripe-Signature, vypíše odpověď), takže se celý tok dá testovat
- * podepsanými falešnými eventy (scripts/tests/test_licence_navzdy_650.php, sekce I).
+ * podepsanými falešnými eventy (scripts/tests/test_licence_navzdy_650.php, sekce I a J).
  *
  * Volající musí mít načtené: vendor/_lib.php (vendor_audit, license_generate_with_packages),
  * vendor/_mail.php (vendor_mail_template_license, vendor_send_mail, vendor_send_admin_*) a
  * vendor/_stripe.php (stripe_verify_signature, stripe_session_mismatch, stripe_intent_mismatch).
  */
 
-require_once __DIR__ . '/_shop_pricing_lib.php';   // shop_claim_paid, shop_issue_licence
+require_once __DIR__ . '/_shop_pricing_lib.php';   // shop_fulfil_order, shop_fulfil_notify, shop_payment_problem
 
 /**
  * Z události vytáhne zaplacenou platbu, nebo řekne, proč ji přeskočit (odpověď 200 → Stripe neopakuje).
  * Vrací ['skip' => text] | ['kind' => 'session'|'intent', 'object' => …, 'order_no' => …, 'payment_id' => …, 'via' => …].
+ *   payment_id = id, pod kterým platbu eviduje objednávka po zaplacení (PaymentIntent; u session za 0 Kč id session).
  */
 function stripe_webhook_payment(array $event): array {
     $type = (string) ($event['type'] ?? '');
     $obj  = is_array($event['data']['object'] ?? null) ? $event['data']['object'] : [];
 
-    // Checkout Session dokončena (karta) nebo dozaplacena později (odložené metody)
+    // Checkout Session dokončena (karta, Apple Pay, Google Pay) nebo dozaplacena později (odložené metody)
     if ($type === 'checkout.session.completed' || $type === 'checkout.session.async_payment_succeeded') {
         // 🔒 v3.0.650 — „completed" u odložené platby ještě NENÍ zaplaceno (payment_status=unpaid) → počkej na
         //   async_payment_succeeded. 'no_payment_required' = objednávka za 0 Kč (kupon) — 0 = 0 ověří stripe_session_mismatch.
@@ -42,7 +47,7 @@ function stripe_webhook_payment(array $event): array {
                 'payment_id' => (string) (($obj['payment_intent'] ?? '') ?: ($obj['id'] ?? ''))];
     }
 
-    // 🆕 v3.0.651 — Apple Pay / Google Pay z checkout.html: PaymentIntent bez Checkout Session
+    // v3.0.651 — PaymentIntent s naší metadata.order_no (obranně; zakládání vypnuté v3.0.654, viz hlavička)
     if ($type === 'payment_intent.succeeded') {
         $orderNo = (string) ($obj['metadata']['order_no'] ?? '');
         // PaymentIntent vzniklý z Checkout Session naši metadata nemá (ta je na session) → vyřídí ho
@@ -57,9 +62,60 @@ function stripe_webhook_payment(array $event): array {
 }
 
 /**
+ * Eviduje objednávka právě TUHLE platbu? Opakované doručení, souběh webhook ∥ ověření = ano.
+ *   Jiná platba (druhá záložka Checkout, zaplaceno i převodem / přes GoPay, ruční „zaplaceno") = ne.
+ *   Zabrání ukládá PaymentIntent (stripe_init před platbou ukládá id session → to ještě „tahle platba" není).
+ */
+function stripe_webhook_same_payment(array $order, array $pay): bool {
+    $pid = (string) ($order['payment_id'] ?? '');
+    return $pid !== '' && $pid === (string) ($pay['payment_id'] ?? '');
+}
+
+/** Částka platby z události pro dodavatele, např. „15 980,00 CZK". */
+function stripe_webhook_amount_text(array $pay): string {
+    $o = $pay['object'] ?? [];
+    $cents = ($pay['kind'] ?? '') === 'intent' ? ($o['amount_received'] ?? null) : ($o['amount_total'] ?? null);
+    if ($cents === null) return 'částka neuvedena';
+    return number_format(((int) $cents) / 100, 2, ',', ' ') . ' ' . strtoupper((string) ($o['currency'] ?? ''));
+}
+
+/** Proč je objednávka pro další platbu „hotová" — podle stavu: 'refunded' | 'paid' | 'license_exists' (zrušená s licencí). */
+function stripe_webhook_done_reason(array $order): string {
+    return match ((string) ($order['payment_status'] ?? '')) {
+        'refunded' => 'refunded',
+        'paid'     => 'paid',
+        default    => 'license_exists',
+    };
+}
+
+/**
+ * 🔔 v3.0.654 (S5) — platba, kterou objednávka nepotřebovala (dřív tiché 200 „already paid"): poznámka + audit
+ *   k objednávce a upozornění dodavateli k vrácení — jednou na objednávku a platbu (shop_payment_problem).
+ *   $why: 'paid' | 'refunded' | 'license_exists' | 'repaired' (zaplacená jinak bez licence, teď dokončená)
+ */
+function stripe_webhook_report(PDO $pdo, array $order, array $pay, string $why): string {
+    $orderNo = (string) ($order['order_no'] ?? '');
+    $plat    = 'platba Stripe ' . stripe_webhook_amount_text($pay) . ' (' . (($pay['payment_id'] ?? '') ?: '—') . ')';
+    $prev    = ((string) ($order['payment_id'] ?? '')) ?: 'žádná';
+    $what = match ($why) {
+        'refunded'       => "Přišla $plat k objednávce, která už je VRÁCENÁ — peníze jsou na účtu znovu. "
+                          . 'Licenci nevystavuji; platbu vrať v administraci Stripe.',
+        'license_exists' => "Přišla $plat ke zrušené objednávce, která už licenci má (#" . (int) ($order['license_id'] ?? 0) . '). '
+                          . 'Druhou licenci nevystavuji — zkontroluj licenci; pokud platbu nechceš přijmout, vrať ji v administraci Stripe.',
+        'repaired'       => "Přišla $plat k objednávce, která už byla zaplacená jinak (uložená platba: $prev), ale nebyla dokončená. "
+                          . 'Teď se dokončila — pokud zákazník platil dvakrát, jednu platbu vrať.',
+        default          => "Přišla další $plat k objednávce, která už je zaplacená (uložená platba: $prev). "
+                          . 'Licenci podruhé nevystavuji — pokud jde o druhou platbu, vrať ji v administraci Stripe.',
+    };
+    return shop_payment_problem($pdo, $order, (string) ($pay['payment_id'] ?? ''), 'stripe_webhook', $what,
+        'APPEK — platba navíc k objednávce ' . $orderNo . ' (vrátit?)', "Objednávka $orderNo.\n\n$what");
+}
+
+/**
  * Zpracuje jedno doručení: podpis → událost → objednávka → ověření platby → stripe_webhook_fulfil().
  * Vrací [HTTP kód, text odpovědi]: 4xx = Stripe doručení zopakuje, 200 = vyřízeno (i „není co dělat").
- * Výjimky (např. výpadek DB) propouští — endpoint z nich udělá 500, aby to Stripe zkusil znovu.
+ * Výjimky (výpadek DB, selhané vystavení) propouští — endpoint z nich udělá 500 a Stripe to zkusí znovu;
+ * od v3.0.654 je to bezpečné (zabrání + vystavení jsou jedna transakce, nic se nezapsalo).
  */
 function stripe_webhook_handle(PDO $pdo, string $payload, string $sigHeader): array {
     if (!stripe_verify_signature($payload, $sigHeader)) {
@@ -78,7 +134,17 @@ function stripe_webhook_handle(PDO $pdo, string $payload, string $sigHeader): ar
     $st->execute(['no' => $orderNo]);
     $order = $st->fetch(PDO::FETCH_ASSOC);
     if (!$order) return [404, 'order not found'];
-    if ($order['payment_status'] === 'paid') return [200, 'already paid'];   // idempotence
+
+    $status = (string) $order['payment_status'];
+    $same   = stripe_webhook_same_payment($order, $pay);
+
+    // Hotová objednávka (zaplacená s licencí / vrácená): nic nevystavovat. Opakované doručení téže platby = OK;
+    //   🔔 v3.0.654 JINÁ platba = zákazník zaplatil znovu → dodavatel ji vrátí (dřív tiché „already paid").
+    if ($status === 'refunded' || ($status === 'paid' && !empty($order['license_id']))) {
+        if ($same) return [200, 'already paid'];
+        stripe_webhook_report($pdo, $order, $pay, stripe_webhook_done_reason($order));
+        return [200, 'already paid · other payment reported'];
+    }
 
     // 🔒 v3.0.650 — platba patří k objednávce a sedí ČÁSTKA + měna (jako GoPay callback)
     $mismatch = $pay['kind'] === 'intent'
@@ -86,71 +152,59 @@ function stripe_webhook_handle(PDO $pdo, string $payload, string $sigHeader): ar
         : stripe_session_mismatch($pay['object'], $order);
     if ($mismatch !== null) {
         error_log("stripe_webhook: $mismatch · order=$orderNo — NEoznačeno paid");
-        try {
-            vendor_send_admin_alert('APPEK — Stripe platba nesedí s objednávkou ' . $orderNo,
-                "$mismatch.\nObjednávka NEbyla označena jako zaplacená a licence se nevystavila. Zkontroluj platbu ve Stripe.");
-        } catch (Throwable $e) { error_log('stripe_webhook alert: ' . $e->getMessage()); }
+        // v3.0.654 — poznámka + audit u objednávky; upozornění jen jednou na platbu (Stripe event opakuje)
+        shop_payment_problem($pdo, $order, $pay['payment_id'], 'stripe_webhook',
+            "Stripe: $mismatch. Objednávka NEoznačena jako zaplacená — zkontroluj platbu ve Stripe, případně ji vrať.",
+            'APPEK — Stripe platba nesedí s objednávkou ' . $orderNo,
+            "$mismatch.\nObjednávka NEbyla označena jako zaplacená a licence se nevystavila. Zkontroluj platbu ve Stripe.");
         return [200, 'amount mismatch — not processed'];   // 200 = Stripe event neopakuje; dořeší dodavatel ručně
     }
 
-    return [200, stripe_webhook_fulfil($pdo, $order, $pay['payment_id'], $pay['via'])['text']];
+    $res = stripe_webhook_fulfil($pdo, $order, $pay['payment_id'], $pay['via']);
+
+    // 🔔 v3.0.654 — jiná platba, než kterou objednávka eviduje:
+    if ($res['status'] === 'already_paid') {
+        // souběh: objednávku mezitím vyřídila jiná cesta — téže platby (webhook ∥ ověření) = OK, jiné = vrátit
+        if ($res['order'] && !stripe_webhook_same_payment($res['order'], $pay)) {
+            stripe_webhook_report($pdo, $res['order'], $pay, stripe_webhook_done_reason($res['order']));
+        }
+    } elseif (!$same && $status === 'paid' && !empty($res['repaired'])) {
+        stripe_webhook_report($pdo, $res['order'] ?? $order, $pay, 'repaired');   // zaplacená jinak, licence chyběla
+    } elseif (!$same && $status === 'cancelled' && $res['status'] === 'license_exists') {
+        stripe_webhook_report($pdo, $res['order'] ?? $order, $pay, 'license_exists');
+    }
+    return [200, $res['text']];
 }
 
 /**
- * 🔑 Ověřená platba → licence. JEDEN tok pro Checkout Session i PaymentIntent (Apple Pay / Google Pay).
+ * 🔑 Ověřená platba → licence (nebo prodloužení). JEDEN tok pro Checkout Session i PaymentIntent.
  *   Volat AŽ po ověření podpisu, objednávky, částky a měny. $via jde do poznámky licence (kudy se platilo).
- * Vrací ['status' => already_paid|renewal_done|renewal_skipped|renewed|license_exists|issued, 'text' => odpověď webhooku, …].
+ * Vrací ['status' => already_paid|issued|license_exists|renewed|renewal_skipped, 'text' => odpověď webhooku,
+ *        'order' => objednávka po zpracování (nebo null), 'repaired' => dokončeno „zaplaceno bez licence", …].
+ * Výjimku z vystavení propustí (→ 500, Stripe zopakuje) až po upozornění dodavatele.
  */
 function stripe_webhook_fulfil(PDO $pdo, array $order, string $paymentId, string $via): array {
     $orderNo = (string) $order['order_no'];
-
-    // 🔒 v3.0.650 — zabere jen JEDNA notifikace (Stripe smí event doručit víckrát i souběžně → jinak 2 licence)
-    if (!shop_claim_paid($pdo, (int) $order['id'], $paymentId)) {
-        return ['status' => 'already_paid', 'text' => 'already paid'];
-    }
-    $order['payment_status'] = 'paid';
-
-    // 📈 Serverové GA4 měření (nezávislé na souhlasu/prohlížeči) — každý prodej se započítá
-    if (!function_exists('ga4_mp_purchase')) require_once __DIR__ . '/_ga4_mp.php';
-    ga4_mp_purchase($order);
-
-    // 🆕 v3.0.650 — PRODLOUŽENÍ (renew_license_id) se nevystavuje jako nová licence, ale prodlouží stávající
-    if ((int) ($order['renew_license_id'] ?? 0) > 0) {
-        if (!function_exists('vendor_apply_renewal')) require_once dirname(__DIR__) . '/vendor/_renewal.php';
-        $res = vendor_apply_renewal($pdo, $order, 'stripe_webhook');
-        if (!$res) return ['status' => 'renewal_done', 'text' => 'OK · renewal already applied'];
-        if (!empty($res['skipped'])) {
-            return ['status' => 'renewal_skipped', 'renewal' => $res, 'text' => 'OK · renewal NOT applied (' . $res['skipped'] . ' — refund)'];
-        }
-        return ['status' => 'renewed', 'renewal' => $res, 'text' => 'OK · renewal extended ' . $res['months'] . 'm'];
-    }
-
-    // v3.0.650 — objednávka už licenci má (např. zrušená po vystavení a znovu zaplacená) → druhou nevystavuj
-    if (!empty($order['license_id'])) {
-        return ['status' => 'license_exists', 'text' => 'OK · paid · license already issued'];
-    }
-
-    // v3.0.650 — sdílené vystavení (koupě navždy, PRONÁJEM s datem a rental=1)
-    $lic = shop_issue_licence($pdo, $order, "Auto-generated z $via · order $orderNo");
-
-    $emailOk = false;
     try {
-        $tpl = vendor_mail_template_license([
-            'customer_name'  => $order['customer_name'],
-            'customer_email' => $order['customer_email'],
-            'license_key'    => $lic['key'],
-        ], $order);
-        $emailOk = (bool) vendor_send_mail($order['customer_email'], '🔑 Vaše APPEK licence je připravená', $tpl['html'], $tpl['text']);
-    } catch (Throwable $e) { error_log('stripe_webhook mail: ' . $e->getMessage()); }
+        $res = shop_fulfil_order($pdo, (int) $order['id'], $paymentId !== '' ? $paymentId : null,
+                                 "Auto-generated z $via · order $orderNo", 'stripe_webhook');
+    } catch (Throwable $e) {
+        shop_fulfil_failure($pdo, $order, 'stripe_webhook', $e);   // upozornění dodavateli (max 1× za 6 h)
+        throw $e;
+    }
+    $emailOk = shop_fulfil_notify($pdo, $res, 'stripe_webhook');
 
-    vendor_audit($pdo, ['username' => 'stripe_webhook'], 'shop_auto_paid', ['id' => $lic['id'], 'license_key' => $lic['key']], $orderNo);
-
-    // 🆕 v2.9.208 — admin notifikace (best-effort)
-    try {
-        if (function_exists('vendor_send_admin_notification')) {
-            vendor_send_admin_notification($order, ['license_key' => $lic['key']]);
-        }
-    } catch (Throwable $e) { error_log('stripe_webhook admin notification: ' . $e->getMessage()); }
-
-    return ['status' => 'issued', 'license_id' => $lic['id'], 'license_key' => $lic['key'], 'email_sent' => $emailOk, 'text' => 'OK'];
+    $text = match ($res['status']) {
+        'issued'          => !empty($res['repaired']) ? 'OK · completed (order was paid without licence)' : 'OK',
+        'license_exists'  => 'OK · paid · license already issued',
+        'renewed'         => 'OK · renewal extended ' . (int) ($res['renewal']['months'] ?? 0) . 'm',
+        'renewal_skipped' => 'OK · renewal NOT applied (' . ($res['renewal']['skipped'] ?? '?') . ' — refund)',
+        default           => 'already paid',      // done / missing — vyřízeno jinou cestou (souběh) nebo vrácená
+    };
+    $out = ['status' => in_array($res['status'], ['done', 'missing'], true) ? 'already_paid' : $res['status'],
+            'text' => $text, 'order' => $res['order'] ?? null, 'repaired' => !empty($res['repaired']), 'email_sent' => $emailOk];
+    foreach (['license_id', 'license_key', 'renewal'] as $k) {
+        if (array_key_exists($k, $res)) $out[$k] = $res[$k];
+    }
+    return $out;
 }

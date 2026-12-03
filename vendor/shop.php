@@ -86,10 +86,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             }
             // v3.0.650 — sdílené vystavení (koupě navždy, pronájem s datem a rental=1)
+            // 🔒 v3.0.654 — přes shop_fulfil_order(): zamkne objednávku, takže souběžný pokus platební brány
+            //   (od 3.0.654 dokončuje i „zaplaceno bez licence") nevystaví druhou licenci
             require_once __DIR__ . '/../api/_shop_pricing_lib.php';
-            $lic = shop_issue_licence($pdo, $order, 'Auto-generated z objednávky ' . $order['order_no'], (int) $user['id']);
-            $licenseId = $lic['id'];
-            $key = $lic['key'];
+            $res = shop_fulfil_order($pdo, (int) $order['id'], null, 'Auto-generated z objednávky ' . $order['order_no'],
+                                     (string) ($user['username'] ?? 'vendor'), (int) $user['id']);
+            if ($res['status'] !== 'issued') {
+                throw new Exception('Licence už vygenerována (objednávku mezitím dokončila platební brána) — obnov stránku.');
+            }
+            $licenseId = $res['license_id'];
+            $key = $res['license_key'];
 
             vendor_audit($pdo, $user, 'shop_license_gen', ['id' => $licenseId, 'license_key' => $key], $order['order_no']);
 
@@ -411,6 +417,9 @@ if ($detailId > 0) {
           <td><span class="badge <?= htmlspecialchars($o['payment_status']) ?>"><?= htmlspecialchars($o['payment_status']) ?></span>
             <?php if (str_contains((string) ($o['notes'] ?? ''), 'PRODLOUŽENÍ NEPROVEDENO')): /* v3.0.650 — viz vendor_apply_renewal */ ?>
               <br><span title="Zaplacené prodloužení se neprovedlo — vyřeš platbu (detail objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ vyřešit platbu</span>
+            <?php endif; ?>
+            <?php if (str_contains((string) ($o['notes'] ?? ''), 'PLATBA K VYŘEŠENÍ')): /* v3.0.654 — viz shop_payment_problem */ ?>
+              <br><span title="Přišla platba navíc nebo nesedí s objednávkou — zkontroluj ji, případně vrať (poznámka v detailu objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ platba k vyřešení</span>
             <?php endif; ?></td>
           <td>
             <?php if ($o['license_key']): ?>

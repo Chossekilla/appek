@@ -127,8 +127,8 @@ function stripe_session_mismatch(array $session, array $order): ?string {
 }
 
 /**
- * 🔒 v3.0.651 — sedí zaplacený PaymentIntent (Apple Pay / Google Pay z checkout.html, viz
- *   stripe_create_payment_intent) s objednávkou? Obdoba stripe_session_mismatch:
+ * 🔒 v3.0.651 — sedí zaplacený PaymentIntent s naší metadata.order_no s objednávkou? (obranná větev webhooku;
+ *   takové PaymentIntenty zakládal jen Payment Request Button, v3.0.654 odstraněný) Obdoba stripe_session_mismatch:
  *   • PaymentIntent patří k TÉTO objednávce: metadata.order_no == order_no;
  *   • SKUTEČNĚ přijatá částka (amount_received, ne požadovaná amount) == total_kc v haléřích a měna CZK.
  * Vrací null = sedí, jinak popis rozdílu (do logu / upozornění dodavateli).
@@ -208,35 +208,9 @@ function stripe_create_checkout(array $order): array {
     return stripe_request('POST', '/checkout/sessions', $params);
 }
 
-/**
- * 🆕 v2.4 — Payment Request API (Apple Pay / Google Pay) — vytvoří PaymentIntent
- * pro frontend Payment Request Button (1-tap mobile checkout bez redirectu).
- *
- * Použití: na frontend stránce /checkout.html → button "Apple Pay / G Pay"
- * (Stripe Elements PRB) → klient získá payment_method.id → POST sem → confirm.
- * Zaplacení potvrdí webhook `payment_intent.succeeded` podle metadata[order_no]
- * (api/_stripe_webhook_lib.php, v3.0.651 — dřív ho webhook ignoroval → zaplaceno bez licence).
- */
-function stripe_create_payment_intent(array $order): array {
-    $cfg = stripe_settings();
-    if ($cfg['stripe_enabled'] !== '1') {
-        return ['ok' => false, 'error' => 'stripe_disabled'];
-    }
-    $currency = stripe_shop_currency();   // v3.0.650 — vždy Kč (dřív z nastavení, bez převodu částky)
-    $amountCents = (int) round(((float) $order['amount_kc']) * 100);
-
-    $params = [
-        'amount'                            => $amountCents,
-        'currency'                          => $currency,
-        'description'                       => $order['description'] ?? 'APPEK',
-        'metadata[order_no]'                => $order['order_no'] ?? '',
-        'automatic_payment_methods[enabled]' => 'true',
-    ];
-    if (!empty($order['customer_email'])) {
-        $params['receipt_email'] = $order['customer_email'];
-    }
-    return stripe_request('POST', '/payment_intents', $params);
-}
+// v3.0.654 — stripe_create_payment_intent() (Payment Request Button) odstraněna: UI ji nikdy nevolalo
+//   (Apple Pay / Google Pay nabízí Stripe přímo v Checkout) a její endpoint api/stripe_payment_intent.php
+//   šel na apexu navázat na libovolnou objednávku. Platby jdou jen přes stripe_create_checkout().
 
 /**
  * Načte detail Checkout Session.
@@ -257,21 +231,21 @@ function stripe_verify_signature(string $payload, string $sigHeader): bool {
     $secret = $cfg['stripe_webhook_secret'];
     if (!$secret) return false;
 
-    // Parse Stripe-Signature header: "t=TIMESTAMP,v1=SIG[,v1=SIG2]"
-    $parts = [];
-    foreach (explode(',', $sigHeader) as $pair) {
-        [$k, $v] = array_pad(explode('=', $pair, 2), 2, '');
-        $parts[$k] = $v;
-    }
-    if (empty($parts['t']) || empty($parts['v1'])) return false;
+    // Stripe-Signature: "t=TIMESTAMP,v1=SIG[,v1=SIG2…][,v0=…]"
+    // 🔒 v3.0.654 — při rotaci webhook secretu posílá Stripe VÍC podpisů v1 (starým i novým secretem):
+    //   platí, když sedí KTERÝKOLI. Dřív vyhrál jen poslední → během rotace webhook odmítal pravé eventy.
+    if (!preg_match('/(?:^|,)\s*t=(\d+)\s*(?:,|$)/', $sigHeader, $mt)) return false;
+    if (!preg_match_all('/(?:^|,)\s*v1=([0-9a-fA-F]+)\s*(?=,|$)/', $sigHeader, $mv) || !$mv[1]) return false;
 
     // Tolerance ±5 minut
-    $ts = (int) $parts['t'];
+    $ts = (int) $mt[1];
     if (abs(time() - $ts) > 300) return false;
 
-    $signedPayload = $ts . '.' . $payload;
-    $expected = hash_hmac('sha256', $signedPayload, $secret);
-    return hash_equals($expected, $parts['v1']);
+    $expected = hash_hmac('sha256', $ts . '.' . $payload, $secret);
+    foreach ($mv[1] as $sig) {
+        if (hash_equals($expected, strtolower($sig))) return true;
+    }
+    return false;
 }
 
 /**

@@ -529,12 +529,13 @@ if (!$totpEnabled) {
 
         <div class="info-box">
           Webhook URL: <code><?= htmlspecialchars(($_SERVER['REQUEST_SCHEME'] ?? 'https') . '://' . ($_SERVER['HTTP_HOST'] ?? 'appek.cz')) ?>/api/stripe_webhook.php</code><br>
-          <!-- v3.0.651 — Apple Pay / Google Pay na checkout.html platí přes PaymentIntent (bez Checkout Session):
-               bez události payment_intent.succeeded peníze přijdou, ale licence se nevystaví -->
-          Ve Stripe (Developers → Webhooks) musí endpoint odebírat <strong>všechny tři</strong> události:
-          <code>checkout.session.completed</code>, <code>checkout.session.async_payment_succeeded</code>
-          a <code>payment_intent.succeeded</code> — bez té poslední Apple Pay / Google Pay platby projdou,
-          ale licence se zákazníkovi nevystaví.
+          <!-- v3.0.654 — oprava nápovědy z v3.0.651: Apple Pay / Google Pay nabízí Stripe přímo v Checkout
+               (checkout.html → payByStripe → api/stripe_init.php), takže stačí události Checkout Session.
+               payment_intent.succeeded webhook obslouží jen obranně (Payment Request Button je odstraněný). -->
+          Ve Stripe (Developers → Webhooks) musí endpoint odebírat události
+          <code>checkout.session.completed</code> a <code>checkout.session.async_payment_succeeded</code>.
+          Apple Pay a Google Pay nabízí Stripe přímo v platební bráně Checkout, takže jdou stejnou cestou —
+          událost <code>payment_intent.succeeded</code> přidávat není potřeba.
         </div>
 
         <div style="display:flex;gap:6px;flex-wrap:wrap">

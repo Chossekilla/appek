@@ -12,13 +12,19 @@
  *   E) heartbeat vendor_hb_expires + SIMULACE KLIENTŮ v3.0.301–HEAD (license_validity z git tagů):
  *      po převodu na „navždy" nesmí žádná verze nechat staré datum
  *   F) portál my.appek.cz: my_can_renew / my_renewal_unneeded
- *   I) v3.0.651 Stripe webhook s PODEPSANÝMI falešnými eventy: payment_intent.succeeded (Apple Pay /
- *      Google Pay z checkout.html) vystaví licenci / prodlouží, ověří částku + měnu, PaymentIntent
- *      z Checkout Session ignoruje; Checkout Session cesta beze změny
+ *   I) v3.0.651 Stripe webhook s PODEPSANÝMI falešnými eventy: Checkout Session (i Apple Pay / Google Pay)
+ *      a obranná větev payment_intent.succeeded s naší metadata — licence / prodloužení, částka + měna,
+ *      PaymentIntent z Checkout Session ignoruje
+ *   J) v3.0.654: S1 zabrání + vystavení atomicky (trigger shodí vystavení → nic se nezapíše, retry dokončí,
+ *      upozornění jednou), dokončení „zaplaceno bez licence", SOUBĚH procesů (webhook ∥ webhook ∥ ověření)
+ *      → právě jedna licence; S2 total_kc v každém „paid"; S3 víc podpisů v1; S4 ověření po návratu
+ *      (?order= povinný, cizí session, limit na IP, bez klíče); S5 platba navíc → poznámka + audit + upozornění
+ *      jednou; S6/S7 Payment Request Button pryč (stub 410, mimo whitelist apexu)
  *
  * Pracuje ve SCRATCH databázi appek_t650 (tabulky zkopírované z lokální vendor DB) — lokální vendor
- * data ani produkci nemění. E-maily jsou podvržené (nic se neodesílá), GA4 taky, Stripe se nevolá.
- * Webhook secret je testovací a leží jen ve scratch vendor_settings.
+ * data ani produkci nemění. E-maily jsou podvržené (nic se neodesílá), GA4 taky, Stripe se nevolá
+ * (ověření po návratu dostává podvrženou session). Webhook secret je testovací a leží jen ve scratch
+ * vendor_settings. Sekce J spouští souběžné procesy tohoto souboru (--worker) proti téže scratch DB.
  */
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 $repo = realpath(__DIR__ . '/../..');
@@ -27,7 +33,12 @@ chdir($repo);
 // ── podvržené e-maily (definované DŘÍV než cokoli z vendoru) ──
 $GLOBALS['MAILS'] = [];
 function vendor_send_mail($to, $subj, $html, $text = null, $reply = null, &$err = null) { $GLOBALS['MAILS'][] = ['to' => $to, 'subj' => $subj, 'html' => $html, 'text' => $text]; return true; }
-function vendor_send_admin_alert($subj, $text) { $GLOBALS['MAILS'][] = ['to' => 'ADMIN-ALERT', 'subj' => $subj, 'text' => $text]; return true; }
+// $GLOBALS['ALERT_FAIL'] = true → upozornění „neodejde" (chybí adresa dodavatele / SMTP) a vrátí false
+function vendor_send_admin_alert($subj, $text) {
+    if (!empty($GLOBALS['ALERT_FAIL'])) return false;
+    $GLOBALS['MAILS'][] = ['to' => 'ADMIN-ALERT', 'subj' => $subj, 'text' => $text];
+    return true;
+}
 function vendor_send_admin_notification($o, $l, $k = 'payment') { $GLOBALS['MAILS'][] = ['to' => 'ADMIN-NOTIF', 'kind' => $k]; return true; }
 function vendor_mail_template_license(array $l, array $o = []): array { return ['html' => 'KLÍČ ' . $l['license_key'], 'text' => 'KLÍČ ' . $l['license_key']]; }
 // GA4 Measurement Protocol — nic neodesílat, jen zapsat (api/_ga4_mp.php by navíc natáhl skutečný _mail.php)
@@ -50,6 +61,40 @@ function section(string $t) { echo "\n── $t\n"; }
 // ── scratch DB ──
 $SCR = 'appek_t650';
 if (VENDOR_DB_NAME === $SCR) { echo "STOP: scratch DB = vendor DB\n"; exit(2); }
+
+// ── WORKER pro souběh (sekce J): php test_licence_navzdy_650.php --worker wh|verify START < vstup.json
+//    Jeden proces = jedno doručení webhooku (wh) nebo jedno ověření po návratu (verify) proti SCRATCH DB,
+//    bez přípravy (nic nemaže). START = microtime, kdy všechny procesy vyrazí najednou. Výsledek JSON na stdout.
+if (($argv[1] ?? '') === '--worker') {
+    ini_set('display_errors', 'stderr');
+    $pdo = new PDO('mysql:host=' . VENDOR_DB_HOST . ";dbname=$SCR;charset=utf8mb4", VENDOR_DB_USER, VENDOR_DB_PASS,
+                   [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+    $src = file_get_contents($repo . '/vendor/_stripe.php');
+    if (preg_match('/function stripe_shop_currency\(\): string \{[^\n]*\}/', $src, $mf)) eval($mf[0]);
+    foreach (['stripe_session_mismatch', 'stripe_intent_mismatch', 'stripe_verify_signature'] as $f) {
+        if (preg_match('/function ' . $f . '\(.*?\n\}/s', $src, $mf)) eval($mf[0]);
+    }
+    require $repo . '/api/_stripe_webhook_lib.php';
+    require $repo . '/api/_stripe_verify_lib.php';
+    $in = json_decode((string) stream_get_contents(STDIN), true) ?: [];
+    $start = (float) ($argv[3] ?? 0);
+    if ($start > microtime(true)) time_sleep_until($start);
+    $t0 = microtime(true);
+    try {
+        if (($argv[2] ?? '') === 'verify') {
+            [$code, $body] = stripe_verify_handle($pdo, (string) $in['session_id'], (string) $in['order_no'], (string) $in['ip'],
+                                                  fn(string $sid) => (array) $in['session']);
+        } else {
+            $secret = (string) $pdo->query("SELECT `value` FROM vendor_settings WHERE `key` = 'stripe_webhook_secret'")->fetchColumn();
+            $t = time();
+            [$code, $body] = stripe_webhook_handle($pdo, (string) $in['payload'], "t=$t,v1=" . hash_hmac('sha256', $t . '.' . $in['payload'], $secret));
+        }
+    } catch (Throwable $e) { [$code, $body] = [500, 'EXCEPTION ' . $e->getMessage()]; }
+    echo json_encode(['code' => $code, 'body' => $body, 'mails' => $GLOBALS['MAILS'], 'ga4' => $GLOBALS['GA4'],
+                      't0' => $t0, 't1' => microtime(true)], JSON_UNESCAPED_UNICODE);
+    exit(0);
+}
+
 $srv = new PDO('mysql:host=' . VENDOR_DB_HOST . ';charset=utf8mb4', VENDOR_DB_USER, VENDOR_DB_PASS,
                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 $srv->exec("CREATE DATABASE IF NOT EXISTS `$SCR` CHARACTER SET utf8mb4");
@@ -58,6 +103,7 @@ foreach (['vendor_licenses', 'vendor_shop_orders', 'vendor_packages', 'vendor_au
     $srv->exec("CREATE TABLE `$SCR`.`$t` LIKE `" . VENDOR_DB_NAME . "`.`$t`");
 }
 $srv->exec("INSERT INTO `$SCR`.vendor_packages SELECT * FROM `" . VENDOR_DB_NAME . "`.vendor_packages");
+$srv->exec("DROP TABLE IF EXISTS `$SCR`.vendor_verify_hits");   // limit dotazů ověření (sekce J) vždy od nuly
 $pdo = new PDO('mysql:host=' . VENDOR_DB_HOST . ";dbname=$SCR;charset=utf8mb4", VENDOR_DB_USER, VENDOR_DB_PASS,
                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 shop_pricing_ensure_cols($pdo);
@@ -323,8 +369,9 @@ eval($mc2[0]);
 eval($ms[0]);
 $cur = 'czk';
 ok(stripe_shop_currency() === 'czk', 'Stripe účtuje vždy CZK');
-ok(substr_count($stripeSrc, '$currency = stripe_shop_currency();') === 2 && !str_contains($stripeSrc, "\$cfg['stripe_currency'] ?: 'czk'"),
-   'checkout i payment intent účtují v CZK (ne podle nastavení)');
+// v3.0.654 — payment intent (Payment Request Button) odstraněn → zbývá jen Checkout
+ok(substr_count($stripeSrc, '$currency = stripe_shop_currency();') === 1 && !str_contains($stripeSrc, "\$cfg['stripe_currency'] ?: 'czk'"),
+   'checkout účtuje v CZK (ne podle nastavení)');
 ok(!str_contains(file_get_contents($repo . '/vendor/settings.php'), '<option value="eur"'), 'nastavení už nenabízí EUR');
 // Adaptive Pricing: zákazník platí v EUR, původní Kč v currency_conversion
 ok(stripe_session_mismatch(['client_reference_id' => 'APPEK-ORD-T650', 'amount_total' => 65400, 'currency' => 'eur',
@@ -344,18 +391,34 @@ ok(stripe_session_mismatch(['client_reference_id' => 'APPEK-ORD-T650', 'amount_t
 ok(stripe_session_mismatch(['client_reference_id' => 'APPEK-ORD-T650', 'currency' => $cur], $ord) !== null, 'chybí částka → nesedí');
 $wh = file_get_contents($repo . '/api/_stripe_webhook_lib.php');   // v3.0.651 — logika webhooku je v knihovně (chování: sekce I)
 ok(str_contains($wh, "in_array(\$obj['payment_status'] ?? '', ['paid', 'no_payment_required'], true)"), 'webhook zpracuje jen zaplacenou session (+ 0 Kč)');
-ok(str_contains(file_get_contents($repo . '/api/stripe_session_verify.php'), "in_array(\$stripePaymentStatus, ['paid', 'no_payment_required'], true)"), 'session_verify: zaplaceno nebo 0 Kč');
+// v3.0.654 — logika ověření je v knihovně (chování: sekce J)
+ok(str_contains(file_get_contents($repo . '/api/_stripe_verify_lib.php'), "in_array(\$stripePaymentStatus, ['paid', 'no_payment_required'], true)"), 'session_verify: zaplaceno nebo 0 Kč');
 ok(str_contains(file_get_contents($repo . '/vendor/_stripe.php'), "'allow_promotion_codes'      => 'false'"), 'slevové kódy Stripe vypnuté');
 $sv = file_get_contents($repo . '/api/stripe_session_verify.php');
 ok(!str_contains($sv, '$orderNoIn ?:'), 'session_verify už nevěří ?order=');
-foreach (['api/gopay_callback.php', 'api/_stripe_webhook_lib.php', 'api/stripe_session_verify.php', 'vendor/shop.php'] as $f) {
+// v3.0.654 — zabrání + vystavení jen přes shop_fulfil_order() (jedna transakce); samostatné shop_claim_paid nikde
+foreach (['api/gopay_callback.php', 'api/_stripe_webhook_lib.php', 'api/_stripe_verify_lib.php', 'vendor/shop.php'] as $f) {
     $src = file_get_contents($repo . '/' . $f);
-    ok(str_contains($src, 'shop_issue_licence(') && !str_contains($src, 'INSERT INTO vendor_licenses'), "$f vystavuje jen přes shop_issue_licence");
+    ok(str_contains($src, 'shop_fulfil_order(') && !str_contains($src, 'shop_claim_paid(') && !str_contains($src, 'shop_issue_licence(')
+       && !str_contains($src, 'INSERT INTO vendor_licenses'), "$f vystavuje jen přes shop_fulfil_order (atomicky)");
     ok(!str_contains($src, "'perpetual'"), "$f používá výsledek 'skipped' (ne starý 'perpetual')");
 }
-foreach (['api/gopay_init.php', 'api/stripe_init.php', 'api/stripe_payment_intent.php'] as $f) {
+foreach (['api/gopay_init.php', 'api/stripe_init.php'] as $f) {
     ok(str_contains(file_get_contents($repo . '/' . $f), 'shop_order_unpayable('), "$f odmítá nezaplatitelné objednávky");
 }
+// S6/S7 — Payment Request Button (Apple/Google Pay mimo Checkout) UI nikdy nevolalo → pryč, endpoint jen stub 410
+$piSrc = file_get_contents($repo . '/api/stripe_payment_intent.php');
+ok(str_contains($piSrc, 'http_response_code(410)') && !str_contains($piSrc, 'vendor_db(') && !str_contains($piSrc, 'require'),
+   'api/stripe_payment_intent.php je vypnutý stub (410, nic nenačítá, objednávky nemění)');
+ok(!str_contains($stripeSrc, 'function stripe_create_payment_intent('), 'stripe_create_payment_intent() odstraněna');
+$wl = '';
+foreach (explode("\n", file_get_contents($repo . '/api/.htaccess')) as $line) { if (str_contains($line, 'RewriteCond %{REQUEST_URI}')) $wl = $line; }
+ok($wl !== '' && !str_contains($wl, 'stripe_payment_intent') && str_contains($wl, '|stripe_session_verify|') && str_contains($wl, '|stripe_webhook|')
+   && str_contains($wl, '|stripe_init|'), 'whitelist apexu: bez stripe_payment_intent (→ 302), Checkout / ověření / webhook zůstávají');
+$coSrc = file_get_contents($repo . '/checkout.html');
+ok(!str_contains($coSrc, 'function initStripePaymentRequest') && !str_contains($coSrc, 'payment-request-button')
+   && !str_contains($coSrc, 'stripe_payment_intent.php') && !str_contains($coSrc, 'js.stripe.com'), 'checkout.html: mrtvý Payment Request Button odstraněn');
+ok(str_contains($coSrc, 'async function payByStripe()') && str_contains($coSrc, 'onclick="payByStripe()"'), 'checkout.html: karta / Apple Pay / Google Pay dál přes Stripe Checkout');
 $gc = file_get_contents($repo . '/api/gopay_callback.php');
 ok(str_contains($gc, "\$status['raw']['currency']") && str_contains($gc, 'currency mismatch'), 'GoPay callback ověřuje měnu');
 ok(str_contains(file_get_contents($repo . '/api/shop_buy.php'), "'curr' => 'CZK'"), 'shop_buy: měna vždy CZK');
@@ -382,7 +445,7 @@ $upd($h4, null);
 ok(lic($pdo, $h4)['status'] === 'revoked', 'odvolaná zůstává odvolaná');
 
 // ═════ I) Stripe webhook — PODEPSANÉ falešné eventy (v3.0.651) ═════
-section('I) webhook: payment_intent.succeeded (Apple/Google Pay) + Checkout Session');
+section('I) webhook: Checkout Session + obranná větev payment_intent.succeeded');
 // skutečné funkce z vendor/_stripe.php (celý soubor by natáhl _mail.php → kolize s podvrženými e-maily)
 foreach (['stripe_verify_signature', 'stripe_intent_mismatch'] as $f) {
     if (function_exists($f)) continue;
@@ -397,7 +460,7 @@ function wh_send(array $event): array {
     $payload = json_encode($event, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     return stripe_webhook_handle($GLOBALS['pdo'], $payload, wh_sign($payload, $GLOBALS['WHSEC']));
 }
-/** payment_intent.succeeded jako z Payment Request Button (checkout.html → api/stripe_payment_intent.php). */
+/** payment_intent.succeeded s naší metadata.order_no — obranná větev webhooku (Payment Request Button odstraněn v3.0.654). */
 function pi_event(string $orderNo, int $amount, array $over = []): array {
     return ['id' => 'evt_t651_' . bin2hex(random_bytes(4)), 'object' => 'event', 'type' => 'payment_intent.succeeded',
             'data' => ['object' => $over + ['id' => 'pi_t651_' . bin2hex(random_bytes(6)), 'object' => 'payment_intent',
@@ -508,11 +571,16 @@ $LR = lic($pdo, (int) orow($pdo, $oRent['id'])['license_id']);
 ok($body === 'OK' && (int) ($LR['rental'] ?? 0) === 1 && ($LR['expires_at'] ?? '') === date('Y-m-d', strtotime('+3 months')), 'pronájem → rental=1, platí +3 měsíce');
 
 // 8) objednávka už licenci má (zrušená po vystavení a znovu zaplacená) → druhou nevystavit
+//    v3.0.654 (S5): platbu přijme, ale dodavatel dostane upozornění licenci zkontrolovat / platbu vrátit
+$GLOBALS['MAILS'] = [];
 $oC = mkorder($pdo, ['payment_status' => 'cancelled']);
 shop_issue_licence($pdo, $oC, 'vystaveno dřív');
 $nLic = $licCount();
 [, $body] = wh_send(pi_event($oC['order_no'], 1598000));
 ok($body === 'OK · paid · license already issued' && $licCount() === $nLic, "už vystavená licence → druhá nevznikne (je $body)");
+$al = $mails('ADMIN-ALERT');
+ok(count($al) === 1 && str_contains($al[0]['text'], 'Druhou licenci nevystavuji') && str_contains((string) orow($pdo, $oC['id'])['notes'], SHOP_PAYMENT_PROBLEM_MARK),
+   'zrušená s licencí + platba → dodavatel to ví (upozornění + poznámka u objednávky)');
 
 // 9) neznámá objednávka → 404 (Stripe to zkusí znovu, dodavatel chybu uvidí ve Stripe)
 [$code, $body] = wh_send(pi_event('T651-NEEXISTUJE-' . bin2hex(random_bytes(3)), 1598000));
@@ -547,9 +615,414 @@ ok($code === 400, 'nevalidní JSON → 400');
 $whSrc = file_get_contents($repo . '/api/stripe_webhook.php');
 ok(str_contains($whSrc, 'stripe_webhook_handle(') && !str_contains($whSrc, 'shop_issue_licence(') && !str_contains($whSrc, 'INSERT INTO vendor_licenses'),
    'api/stripe_webhook.php jen volá stripe_webhook_handle');
+// v3.0.654 — oprava nápovědy z v3.0.651: Apple/Google Pay jde přes Checkout → payment_intent.succeeded potřeba není
 $setSrc = file_get_contents($repo . '/vendor/settings.php');
-ok(str_contains($setSrc, 'payment_intent.succeeded') && str_contains($setSrc, 'checkout.session.completed') && str_contains($setSrc, 'checkout.session.async_payment_succeeded'),
-   'nápověda Stripe ve vendoru: webhook odebírá i payment_intent.succeeded');
+ok(str_contains($setSrc, 'checkout.session.completed') && str_contains($setSrc, 'checkout.session.async_payment_succeeded')
+   && str_contains($setSrc, 'přidávat není potřeba') && !str_contains($setSrc, 'všechny tři'),
+   'nápověda Stripe ve vendoru: stačí události Checkout Session, payment_intent.succeeded potřeba není');
+
+// ═════ J) v3.0.654 — atomické vystavení, souběh, ověření po návratu, podpisy, platba navíc ═════
+section('J) v3.0.654: S1 atomicky + retry + souběh · S2 total_kc · S3 víc v1 · S4 ověření · S5 platba navíc');
+require_once $repo . '/api/_stripe_verify_lib.php';
+$audits = function (string $action, string $detailsLike) use ($pdo): int {
+    $s = $pdo->prepare("SELECT COUNT(*) FROM vendor_audit_log WHERE action = :a AND details LIKE :d");
+    $s->execute(['a' => $action, 'd' => $detailsLike]);
+    return (int) $s->fetchColumn();
+};
+$licsFor = function (string $orderNo) use ($pdo): int {
+    $s = $pdo->prepare("SELECT COUNT(*) FROM vendor_licenses WHERE note LIKE :n");
+    $s->execute(['n' => '%' . $orderNo . '%']);
+    return (int) $s->fetchColumn();
+};
+function j_cs(): string { return 'cs_test_t654' . bin2hex(random_bytes(12)); }
+function j_pi(): string { return 'pi_t654_' . bin2hex(random_bytes(6)); }
+/** Checkout Session ve tvaru stripe_get_session() (['ok' => true] + data od Stripe). */
+function j_session(string $id, string $orderNo, int $amount, array $over = []): array {
+    return $over + ['ok' => true, 'id' => $id, 'object' => 'checkout.session', 'client_reference_id' => $orderNo,
+                    'amount_total' => $amount, 'currency' => 'czk', 'payment_status' => 'paid', 'status' => 'complete',
+                    'payment_intent' => j_pi()];
+}
+/** Ověření po návratu s podvrženou session ($session null = Stripe API selže). Bez $ip každé volání z jiné IP (limit). */
+$GLOBALS['STRIPE_CALLS'] = 0;
+$GLOBALS['IPN'] = 0;
+function j_verify(string $sessionId, string $orderNo, ?array $session, ?string $ip = null): array {
+    $ip ??= '10.65.' . intdiv(++$GLOBALS['IPN'], 250) . '.' . ($GLOBALS['IPN'] % 250 + 1);
+    return stripe_verify_handle($GLOBALS['pdo'], $sessionId, $orderNo, $ip, function (string $sid) use ($session): array {
+        $GLOBALS['STRIPE_CALLS']++;
+        return $session ?? ['ok' => false, 'error' => 'HTTP 500: test'];
+    });
+}
+/** BEFORE trigger ve scratch DB, který shodí zápis = výpadek uprostřed vystavení. */
+function j_trigger(PDO $pdo, string $name, string $sql): void {
+    try { $pdo->exec("DROP TRIGGER IF EXISTS $name"); $pdo->exec($sql); }
+    catch (Throwable $e) { ok(false, "trigger $name nejde vytvořit: " . $e->getMessage()); }
+}
+/** Úlohy v samostatných procesech (--worker), které vyrazí NAJEDNOU → skutečný souběh přes zámky v DB. */
+function j_race(array $jobs): array {
+    $start = sprintf('%.6F', microtime(true) + 2.0);
+    $procs = [];
+    foreach ($jobs as $i => [$mode, $in]) {
+        $p = proc_open([PHP_BINARY, __FILE__, '--worker', $mode, $start], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        if (!is_resource($p)) { $procs[$i] = null; continue; }
+        fwrite($pipes[0], json_encode($in, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        fclose($pipes[0]);
+        $procs[$i] = [$p, $pipes];
+    }
+    $out = [];
+    foreach ($procs as $i => $pp) {
+        if ($pp === null) { $out[$i] = ['code' => -1, 'body' => 'proc_open selhal', 'mails' => [], 'ga4' => []]; continue; }
+        [$p, $pipes] = $pp;
+        $o   = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]); fclose($pipes[2]); proc_close($p);
+        $out[$i] = json_decode($o, true) ?: ['code' => -1, 'body' => 'WORKER: ' . trim($o . ' ' . $err), 'mails' => [], 'ga4' => []];
+    }
+    return $out;
+}
+$raceMails = fn(array $res, string $to) => array_values(array_filter(array_merge(...array_map(fn($r) => $r['mails'] ?? [], $res)),
+                                                                     fn($m) => ($m['to'] ?? '') === $to));
+$raceGa4   = fn(array $res) => array_merge(...array_map(fn($r) => $r['ga4'] ?? [], $res));
+$raceShow  = fn(array $res) => implode(' | ', array_map(fn($r) => is_array($r['body'] ?? null)
+    ? 'verify:' . ($r['body']['status'] ?? $r['body']['error'] ?? '?') . ':' . ($r['body']['note'] ?? '-') : (string) ($r['body'] ?? ''), $res));
+$jenc = fn(array $ev) => json_encode($ev, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+// ── S1 (a): výpadek uprostřed vystavení — BEFORE INSERT trigger shodí INSERT licence (jen e-maily t654-fail…) ──
+j_trigger($pdo, 't654_fail_ins', "CREATE TRIGGER t654_fail_ins BEFORE INSERT ON vendor_licenses FOR EACH ROW BEGIN
+    IF NEW.customer_email LIKE 't654-fail%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'T654 simulovany vypadek vystaveni'; END IF; END");
+$GLOBALS['MAILS'] = []; $GLOBALS['GA4'] = [];
+$csF = j_cs();
+$oF  = mkorder($pdo, ['customer_email' => 't654-fail@example.invalid', 'payment_id' => $csF]);
+$evF = cs_event('checkout.session.completed', ['id' => $csF, 'client_reference_id' => $oF['order_no'], 'amount_total' => 1598000]);
+$nLic = $licCount();
+$thrown = null;
+try { wh_send($evF); } catch (Throwable $e) { $thrown = $e; }
+ok($thrown !== null && str_contains($thrown->getMessage(), 'T654'), 'webhook: vystavení spadlo → výjimka (endpoint odpoví 500 → Stripe doručení zopakuje)');
+$OF = orow($pdo, $oF['id']);
+ok($OF['payment_status'] === 'pending' && $OF['license_id'] === null && $OF['paid_at'] === null && $OF['payment_id'] === $csF && $licCount() === $nLic,
+   'nic se nezapsalo: objednávka pending bez licence, payment_id beze změny — žádné „zaplaceno bez licence"');
+$al = $mails('ADMIN-ALERT');
+ok(count($al) === 1 && str_contains($al[0]['subj'], 'licence se po platbě nevystavila') && str_contains($al[0]['subj'], $oF['order_no'])
+   && str_contains($al[0]['text'], 'T654'), 'dodavatel dostal upozornění i s chybou');
+ok(!$mails('t654-fail@example.invalid') && !$GLOBALS['GA4'] && !$mails('ADMIN-NOTIF'), 'zákazník nic, GA4 nic, notifikace o prodeji nic');
+// ověření po návratu během výpadku (jiná objednávka)
+$csFV   = j_cs();
+$oFV    = mkorder($pdo, ['customer_email' => 't654-fail-v@example.invalid', 'payment_id' => $csFV]);
+$sessFV = j_session($csFV, $oFV['order_no'], 1598000);
+[$code, $out] = j_verify($csFV, $oFV['order_no'], $sessFV);
+$OFV = orow($pdo, $oFV['id']);
+ok($code === 500 && $out === ['ok' => false, 'error' => 'server_error'], 'ověření: vystavení spadlo → 500 bez textu chyby');
+ok($OFV['payment_status'] === 'pending' && $OFV['license_id'] === null && $OFV['payment_id'] === $csFV,
+   'ověření: nic se nezapsalo (session zůstala → obnovení stránky to zkusí znovu)');
+ok(count($mails('ADMIN-ALERT')) === 2, 'ověření: dodavatel dostal upozornění');
+// Stripe zkouší znovu, výpadek trvá → v auditu ano, další upozornění ne (max 1× za 6 h na objednávku)
+try { wh_send($evF); } catch (Throwable $e) {}
+ok(count($mails('ADMIN-ALERT')) === 2 && $audits('shop_fulfil_failed', $oF['order_no']) === 2, 'opakované selhání: upozornění jen jednou, v auditu obě');
+// výpadek skončil → další doručení / obnovení stránky objednávku dokončí
+$pdo->exec("DROP TRIGGER IF EXISTS t654_fail_ins");
+[$code, $body] = wh_send($evF);
+$OF = orow($pdo, $oF['id']);
+ok($code === 200 && $body === 'OK' && $OF['payment_status'] === 'paid' && (int) $OF['license_id'] > 0
+   && $OF['payment_id'] === $evF['data']['object']['payment_intent'], "webhook po výpadku → dokončeno, licence vystavená (je $code $body)");
+ok($licsFor($oF['order_no']) === 1 && count($mails('t654-fail@example.invalid')) === 1 && $GLOBALS['GA4'] === [$oF['order_no']],
+   'právě jedna licence, jeden e-mail s klíčem, GA4 jednou');
+[$code, $out] = j_verify($csFV, $oFV['order_no'], $sessFV);
+ok($code === 200 && ($out['status'] ?? '') === 'paid' && ($out['total_kc'] ?? null) === 15980.0 && (int) orow($pdo, $oFV['id'])['license_id'] > 0
+   && $licsFor($oFV['order_no']) === 1, 'ověření po výpadku → paid + total_kc, licence právě jedna');
+
+// prodloužení: výpadek uprostřed (BEFORE UPDATE na licenci) → objednávka se nezabere, licence beze změny
+j_trigger($pdo, 't654_fail_upd', "CREATE TRIGGER t654_fail_upd BEFORE UPDATE ON vendor_licenses FOR EACH ROW BEGIN
+    IF OLD.customer_email LIKE 't654-fail%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'T654 simulovany vypadek prodlouzeni'; END IF; END");
+$GLOBALS['MAILS'] = [];
+$datedF = mklic($pdo, ['expires_at' => '2027-09-30', 'customer_email' => 't654-fail-r@example.invalid']);
+$oRF2   = mkorder($pdo, ['tier' => 'renewal', 'renew_license_id' => $datedF, 'rental_months' => 12, 'total_kc' => 3490]);
+$evRF   = cs_event('checkout.session.completed', ['client_reference_id' => $oRF2['order_no'], 'amount_total' => 349000]);
+$thrown = null;
+try { wh_send($evRF); } catch (Throwable $e) { $thrown = $e; }
+$ORF = orow($pdo, $oRF2['id']);
+ok($thrown !== null && $ORF['payment_status'] === 'pending' && $ORF['license_id'] === null && lic($pdo, $datedF)['expires_at'] === '2027-09-30',
+   'prodloužení spadlo → objednávka nezabraná, licence beze změny');
+ok(count($mails('ADMIN-ALERT')) === 1, 'prodloužení spadlo → upozornění dodavateli');
+$pdo->exec("DROP TRIGGER IF EXISTS t654_fail_upd");
+[, $body] = wh_send($evRF);
+ok($body === 'OK · renewal extended 12m' && lic($pdo, $datedF)['expires_at'] === '2028-09-30' && orow($pdo, $oRF2['id'])['payment_status'] === 'paid',
+   "retry → prodlouženo (je $body)");
+[, $body] = wh_send($evRF);
+ok($body === 'already paid' && lic($pdo, $datedF)['expires_at'] === '2028-09-30', 'další doručení → nic, podruhé neprodlouží');
+
+// ── S1: „zaplaceno bez licence" ze starších verzí (výpadek, ruční „zaplaceno") — každá cesta ho dokončí ──
+// a) webhook TÉŽE platby → dokončí, nic nehlásí, datum zaplacení zůstává
+$GLOBALS['MAILS'] = []; $GLOBALS['GA4'] = [];
+$piL = j_pi();
+$oL  = mkorder($pdo, ['payment_status' => 'paid', 'payment_id' => $piL]);
+$pdo->prepare("UPDATE vendor_shop_orders SET paid_at = '2026-11-30 10:00:00' WHERE id = :id")->execute(['id' => $oL['id']]);
+[$code, $body] = wh_send(cs_event('checkout.session.completed', ['client_reference_id' => $oL['order_no'], 'amount_total' => 1598000, 'payment_intent' => $piL]));
+$OL = orow($pdo, $oL['id']);
+ok($code === 200 && $body === 'OK · completed (order was paid without licence)' && (int) $OL['license_id'] > 0 && $OL['paid_at'] === '2026-11-30 10:00:00',
+   "zaplaceno bez licence + webhook téže platby → dokončeno, datum zaplacení zůstalo (je $code $body)");
+ok(count($mails('t650@example.invalid')) === 1 && !$mails('ADMIN-ALERT') && !$GLOBALS['GA4'],
+   'zákazník dostal klíč; upozornění ne (táž platba); GA4 ne (prodej se započítal při zaplacení)');
+// b) zaplaceno JINOU platbou bez licence + přijde další → dokončí a nahlásí možnou dvojí platbu (jednou)
+$GLOBALS['MAILS'] = [];
+$piOld = j_pi();
+$oL2   = mkorder($pdo, ['payment_status' => 'paid', 'payment_id' => $piOld]);
+$evL2  = cs_event('checkout.session.completed', ['client_reference_id' => $oL2['order_no'], 'amount_total' => 1598000]);
+[, $body] = wh_send($evL2);
+$OL2 = orow($pdo, $oL2['id']);
+$al  = $mails('ADMIN-ALERT');
+ok($body === 'OK · completed (order was paid without licence)' && (int) $OL2['license_id'] > 0 && $OL2['payment_id'] === $piOld,
+   'zaplaceno jinou platbou bez licence → dokončeno, uložená platba zůstala');
+ok(count($al) === 1 && str_contains($al[0]['text'], 'Teď se dokončila') && str_contains($al[0]['text'], $piOld)
+   && str_contains((string) $OL2['notes'], SHOP_PAYMENT_PROBLEM_MARK . ' [' . $evL2['data']['object']['payment_intent'] . ']'),
+   'dodavatel ví o možné dvojí platbě (upozornění s oběma platbami + poznámka)');
+[, $body] = wh_send($evL2);
+ok($body === 'already paid · other payment reported' && count($mails('ADMIN-ALERT')) === 1, 'opakované doručení → druhé upozornění NEodejde');
+// c) ruční „Vygenerovat licenci" ve vendoru (zaplaceno převodem) — tatáž funkce, souběh s bránou hlídá zámek
+$oL3 = mkorder($pdo, ['payment_status' => 'paid', 'payment_method' => 'bank']);
+$r3  = shop_fulfil_order($pdo, $oL3['id'], null, 'Auto-generated z objednávky ' . $oL3['order_no'], 'vendor-test', 7);
+ok($r3['status'] === 'issued' && !$r3['claimed'] && $r3['repaired'] && (int) (lic($pdo, (int) $r3['license_id'])['issued_by_id'] ?? 0) === 7,
+   'vendor: zaplacená bez licence → vystaveno (issued_by_id), znovu se nezabírá');
+ok(shop_fulfil_order($pdo, $oL3['id'], null, 'x', 'vendor-test', 7)['status'] === 'done' && $licsFor($oL3['order_no']) === 1,
+   'vendor: druhé kliknutí → done, licence jedna');
+// d) ověření po návratu: zaplaceno bez licence s uloženým PaymentIntentem — session musí patřit TÉŽE platbě
+$piV  = j_pi();
+$csV2 = j_cs();
+$oLV  = mkorder($pdo, ['payment_status' => 'paid', 'payment_id' => $piV]);
+[$code, $out] = j_verify($csV2, $oLV['order_no'], j_session($csV2, $oLV['order_no'], 1598000));   // session jiné platby
+ok($code === 409 && $out === ['ok' => false, 'error' => 'unknown_session'] && orow($pdo, $oLV['id'])['license_id'] === null,
+   'zaplaceno bez licence + session jiné platby → 409, nic nevystaveno');
+[$code, $out] = j_verify($csV2, $oLV['order_no'], j_session($csV2, $oLV['order_no'], 1598000, ['payment_intent' => $piV]));
+ok($code === 200 && ($out['status'] ?? '') === 'paid' && ($out['note'] ?? '') === 'completed' && ($out['total_kc'] ?? null) === 15980.0
+   && (int) orow($pdo, $oLV['id'])['license_id'] > 0, 'session téže platby → dokončeno (note completed, total_kc)');
+
+// ── S1 (b): obě události pro jednu objednávku → právě jedna licence ──
+$GLOBALS['MAILS'] = []; $GLOBALS['GA4'] = [];
+foreach (['session → PaymentIntent' => true, 'PaymentIntent → session' => false] as $label => $sessionFirst) {
+    $oE2 = mkorder($pdo, []);
+    $piE = j_pi();
+    $evS = cs_event('checkout.session.completed', ['client_reference_id' => $oE2['order_no'], 'amount_total' => 1598000, 'payment_intent' => $piE]);
+    $evI = pi_event($oE2['order_no'], 1598000, ['id' => $piE]);
+    [, $b1] = wh_send($sessionFirst ? $evS : $evI);
+    [, $b2] = wh_send($sessionFirst ? $evI : $evS);
+    ok($b1 === 'OK' && $b2 === 'already paid' && $licsFor($oE2['order_no']) === 1 && orow($pdo, $oE2['id'])['payment_id'] === $piE,
+       "$label (táž platba): jedna licence, druhá událost already paid (je $b1 / $b2)");
+}
+ok(count($mails('t650@example.invalid')) === 2 && count($GLOBALS['GA4']) === 2 && !$mails('ADMIN-ALERT'),
+   'po jednom e-mailu a GA4 na objednávku, žádné upozornění');
+
+// SOUBĚH: 6 procesů NAJEDNOU — 2× checkout.session.completed, 2× payment_intent.succeeded (táž platba), 2× ověření po návratu
+$csX = j_cs();
+$piX = j_pi();
+$oX  = mkorder($pdo, ['payment_id' => $csX]);
+$pS  = $jenc(cs_event('checkout.session.completed', ['id' => $csX, 'client_reference_id' => $oX['order_no'], 'amount_total' => 1598000, 'payment_intent' => $piX]));
+$pI  = $jenc(pi_event($oX['order_no'], 1598000, ['id' => $piX]));
+$vin = ['session' => j_session($csX, $oX['order_no'], 1598000, ['payment_intent' => $piX]), 'session_id' => $csX, 'order_no' => $oX['order_no']];
+$res = j_race([['wh', ['payload' => $pS]], ['wh', ['payload' => $pS]], ['wh', ['payload' => $pI]], ['wh', ['payload' => $pI]],
+               ['verify', $vin + ['ip' => '10.66.0.1']], ['verify', $vin + ['ip' => '10.66.0.2']]]);
+$OX = orow($pdo, $oX['id']);
+// diagnostika: procesy opravdu běžely naráz (start v rozmezí ms, všechny vyrazily dřív, než první skončil)
+$t0s = array_filter(array_column($res, 't0'));
+$t1s = array_filter(array_column($res, 't1'));
+if (count($t0s) === 6 && count($t1s) === 6) {
+    printf("  (souběh: 6 procesů vyrazilo v rozmezí %.1f ms; první skončil %.1f ms po startu → %s)\n",
+           (max($t0s) - min($t0s)) * 1000, (min($t1s) - min($t0s)) * 1000, max($t0s) < min($t1s) ? 'běh se překrýval' : 'BEZ překryvu');
+}
+ok(!array_filter($res, fn($r) => ($r['code'] ?? 0) !== 200), 'souběh: všech 6 odpovědí 200 (' . $raceShow($res) . ')');
+ok($licsFor($oX['order_no']) === 1 && $OX['payment_status'] === 'paid' && (int) $OX['license_id'] > 0 && $OX['payment_id'] === $piX,
+   'souběh 6 procesů → právě JEDNA licence, objednávka zaplacená, payment_id = PaymentIntent');
+$issuers = array_filter($res, fn($r) => ($r['body'] ?? null) === 'OK'
+    || (is_array($r['body'] ?? null) && ($r['body']['status'] ?? '') === 'paid' && !isset($r['body']['note'])));
+ok(count($issuers) === 1, 'licenci vystavil právě jeden proces, ostatní already paid / already_processed');
+// total_kc přes JSON z workeru: podle serialize_precision přijde 15980 nebo 15980.0 → porovnat číselně (JS je nerozlišuje)
+ok(count(array_filter($res, fn($r) => is_array($r['body'] ?? null) && ($r['body']['status'] ?? '') === 'paid'
+         && isset($r['body']['total_kc']) && (float) $r['body']['total_kc'] === 15980.0)) === 2,
+   'obě ověření po návratu: paid + total_kc (i to, které čekalo na zámek)');
+ok(count($raceMails($res, 't650@example.invalid')) === 1 && count($raceGa4($res)) === 1 && !$raceMails($res, 'ADMIN-ALERT'),
+   'souběh: jeden e-mail s klíčem, GA4 jednou, žádné upozornění (táž platba)');
+
+// SOUBĚH dvou RŮZNÝCH plateb (zákazník zaplatil ve dvou záložkách) → jedna licence + upozornění vrátit tu druhou, jednou
+$oY  = mkorder($pdo, []);
+$piY = [j_pi(), j_pi()];
+$pY  = array_map(fn($p) => $jenc(cs_event('checkout.session.completed', ['client_reference_id' => $oY['order_no'], 'amount_total' => 1598000, 'payment_intent' => $p])), $piY);
+$res = j_race([['wh', ['payload' => $pY[0]]], ['wh', ['payload' => $pY[0]]], ['wh', ['payload' => $pY[1]]], ['wh', ['payload' => $pY[1]]]]);
+$OY    = orow($pdo, $oY['id']);
+$loser = $OY['payment_id'] === $piY[0] ? $piY[1] : $piY[0];
+$al    = $raceMails($res, 'ADMIN-ALERT');
+ok($licsFor($oY['order_no']) === 1 && in_array($OY['payment_id'], $piY, true), 'dvě různé platby souběžně → právě jedna licence (' . $raceShow($res) . ')');
+ok(count($al) === 1 && str_contains($al[0]['text'], $loser) && substr_count((string) $OY['notes'], SHOP_PAYMENT_PROBLEM_MARK) === 1
+   && str_contains((string) $OY['notes'], "[$loser]"), 'upozornění vrátit DRUHOU platbu právě jednou (+ poznámka u objednávky)');
+
+// SOUBĚH u prodloužení: 2× webhook + 1× ověření → prodlouženo právě jednou
+$datedX = mklic($pdo, ['expires_at' => '2027-04-04']);
+$csR = j_cs();
+$piR = j_pi();
+$oRX = mkorder($pdo, ['tier' => 'renewal', 'renew_license_id' => $datedX, 'rental_months' => 12, 'total_kc' => 3490, 'payment_id' => $csR]);
+$pR  = $jenc(cs_event('checkout.session.completed', ['id' => $csR, 'client_reference_id' => $oRX['order_no'], 'amount_total' => 349000, 'payment_intent' => $piR]));
+$res = j_race([['wh', ['payload' => $pR]], ['wh', ['payload' => $pR]],
+               ['verify', ['session' => j_session($csR, $oRX['order_no'], 349000, ['payment_intent' => $piR]), 'session_id' => $csR,
+                           'order_no' => $oRX['order_no'], 'ip' => '10.66.1.1']]]);
+ok(lic($pdo, $datedX)['expires_at'] === '2028-04-04' && (int) orow($pdo, $oRX['id'])['license_id'] === $datedX && orow($pdo, $oRX['id'])['payment_status'] === 'paid',
+   'prodloužení v souběhu → +12 měsíců právě jednou (je ' . lic($pdo, $datedX)['expires_at'] . '; ' . $raceShow($res) . ')');
+ok(count($raceMails($res, 't650@example.invalid')) === 1 && count($raceGa4($res)) === 1, 'prodloužení v souběhu: jeden e-mail, GA4 jednou');
+
+// ── S2 + S4: ověření po návratu (payment-done.html) ──
+$calls0 = $GLOBALS['STRIPE_CALLS'];
+[$code, $out] = j_verify(j_cs(), '', null);
+ok($code === 400 && $out === ['ok' => false, 'error' => 'missing_order'], 'bez ?order= → 400 missing_order');
+[$code, $out] = j_verify('cs_test_kratke', 'T650-abcdef', null);
+ok($code === 400 && $out === ['ok' => false, 'error' => 'invalid_session_id'], 'nesmyslné session_id → 400');
+[$code, $out] = j_verify(j_cs(), 'T650-NEEXISTUJE', null);
+ok($code === 404 && $out === ['ok' => false, 'error' => 'order_not_found'], 'neznámá objednávka → 404');
+ok($GLOBALS['STRIPE_CALLS'] === $calls0, '…a Stripe se kvůli tomu vůbec nevolal');
+$csA = j_cs();
+$oU  = mkorder($pdo, ['payment_id' => $csA, 'total_kc' => 12990]);
+[$code, $out] = j_verify(j_cs(), $oU['order_no'], j_session($csA, $oU['order_no'], 1299000));
+ok($code === 409 && $out === ['ok' => false, 'error' => 'unknown_session'] && $GLOBALS['STRIPE_CALLS'] === $calls0,
+   'session, kterou objednávka nezná (cizí / stará záložka) → 409 bez volání Stripe');
+$oU0 = mkorder($pdo, []);
+[$code] = j_verify($csA, $oU0['order_no'], j_session($csA, $oU0['order_no'], 1598000));
+ok($code === 409 && orow($pdo, $oU0['id'])['payment_status'] === 'pending', 'objednávka bez uložené session (nešla přes Stripe) → 409, nic se nezměnilo');
+[$code, $out] = j_verify($csA, $oU['order_no'], null);
+ok($code === 502 && $out === ['ok' => false, 'error' => 'stripe_api_failed'], 'Stripe API selže → 502 bez detailu chyby');
+[$code, $out] = j_verify($csA, $oU['order_no'], j_session($csA, 'T650-CIZI00', 1299000));
+ok($code === 400 && $out === ['ok' => false, 'error' => 'order_mismatch'], 'session jiné objednávky → 400 order_mismatch');
+[, $out] = j_verify($csA, $oU['order_no'], j_session($csA, $oU['order_no'], 1299000, ['payment_status' => 'unpaid', 'status' => 'open']));
+ok(($out['status'] ?? '') === 'pending', 'nezaplaceno → pending');
+[, $out] = j_verify($csA, $oU['order_no'], j_session($csA, $oU['order_no'], 1299000, ['payment_status' => 'unpaid', 'status' => 'expired']));
+ok(($out['status'] ?? '') === 'failed', 'vypršelá session → failed');
+// částka nesedí → 409; upozornění + poznámka + audit JEN JEDNOU, i když zákazník stránku obnovuje
+$GLOBALS['MAILS'] = [];
+$sessBad = j_session($csA, $oU['order_no'], 99900);
+for ($i = 0; $i < 3; $i++) { [$code, $out] = j_verify($csA, $oU['order_no'], $sessBad); }
+ok($code === 409 && $out === ['ok' => false, 'error' => 'amount_mismatch', 'order_no' => $oU['order_no']] && orow($pdo, $oU['id'])['payment_status'] === 'pending',
+   'nesedí částka → 409, objednávka nezaplacená');
+ok(count($mails('ADMIN-ALERT')) === 1 && $audits('shop_payment_problem', $oU['order_no'] . ' · %') === 1
+   && substr_count((string) orow($pdo, $oU['id'])['notes'], SHOP_PAYMENT_PROBLEM_MARK) === 1, 'upozornění, audit i poznámka jen JEDNOU po 3 obnoveních');
+// zaplaceno → přesně {ok, status, order_no, total_kc} (S2), bez klíče a e-mailu (S4)
+$GLOBALS['MAILS'] = [];
+$sessOk = j_session($csA, $oU['order_no'], 1299000);
+[$code, $out] = j_verify($csA, $oU['order_no'], $sessOk);
+$OU = orow($pdo, $oU['id']);
+ok($code === 200 && $out === ['ok' => true, 'status' => 'paid', 'order_no' => $oU['order_no'], 'total_kc' => 12990.0],
+   'zaplaceno → paid + total_kc 12990 (je ' . json_encode($out) . ')');
+ok(!str_contains(json_encode($out), (string) $OU['license_key']) && !str_contains(json_encode($out), '@'), 'odpověď bez licenčního klíče a e-mailu');
+ok($OU['payment_status'] === 'paid' && (int) $OU['license_id'] > 0 && $OU['payment_id'] === $sessOk['payment_intent'], 'objednávka zaplacená, payment_id přepsán na PaymentIntent');
+ok(count($mails('t650@example.invalid')) === 1, 'klíč odešel e-mailem (ne v odpovědi)');
+// obnovení po zaplacení: payment_id je teď pi_… → odpověď z DB, Stripe se nevolá, total_kc pořád (S2 i u already_processed)
+$calls1 = $GLOBALS['STRIPE_CALLS'];
+[$code, $out] = j_verify($csA, $oU['order_no'], null);
+ok($code === 200 && $out === ['ok' => true, 'status' => 'paid', 'order_no' => $oU['order_no'], 'total_kc' => 12990.0, 'note' => 'already_processed']
+   && $GLOBALS['STRIPE_CALLS'] === $calls1, 'obnovení po zaplacení → paid + total_kc + already_processed, bez volání Stripe');
+// prodloužení přes ověření: total_kc i u prodloužení a u neprovedeného prodloužení
+$datedV = mklic($pdo, ['expires_at' => '2027-11-11']);
+$csR2   = j_cs();
+$oRV    = mkorder($pdo, ['tier' => 'renewal', 'renew_license_id' => $datedV, 'rental_months' => 12, 'total_kc' => 3490, 'payment_id' => $csR2]);
+[, $out] = j_verify($csR2, $oRV['order_no'], j_session($csR2, $oRV['order_no'], 349000));
+ok(($out['status'] ?? '') === 'paid' && ($out['note'] ?? '') === 'renewed' && ($out['total_kc'] ?? null) === 3490.0 && lic($pdo, $datedV)['expires_at'] === '2028-11-11',
+   'ověření: prodloužení → paid, note renewed, total_kc 3490');
+$foreverV = mklic($pdo, ['expires_at' => null]);
+$csR3     = j_cs();
+$oRV2     = mkorder($pdo, ['tier' => 'renewal', 'renew_license_id' => $foreverV, 'rental_months' => 12, 'total_kc' => 3490, 'payment_id' => $csR3]);
+[, $out] = j_verify($csR3, $oRV2['order_no'], j_session($csR3, $oRV2['order_no'], 349000));
+ok(($out['status'] ?? '') === 'paid' && ($out['note'] ?? '') === 'renewal_not_applied' && ($out['total_kc'] ?? null) === 3490.0 && lic($pdo, $foreverV)['expires_at'] === null,
+   'ověření: prodloužení licence navždy → renewal_not_applied + total_kc, licence zůstala navždy');
+// limit dotazů na IP (jako shop_buy: první adresa z X-Forwarded-For)
+$ipL = '10.67.0.1';
+for ($i = 1; $i <= STRIPE_VERIFY_MAX_HITS; $i++) { [$code] = j_verify(j_cs(), 'T650-LIMIT0', null, $ipL); }
+ok($code === 404, STRIPE_VERIFY_MAX_HITS . '. dotaz z jedné IP ještě projde');
+[$code, $out] = j_verify(j_cs(), 'T650-LIMIT0', null, $ipL);
+ok($code === 429 && $out === ['ok' => false, 'error' => 'rate_limited'], 'další dotaz z téže IP → 429');
+[$code] = j_verify(j_cs(), 'T650-LIMIT0', null, '10.67.0.2');
+ok($code === 404, 'jiná IP limit nemá');
+ok(stripe_verify_client_ip(['HTTP_X_FORWARDED_FOR' => '203.0.113.9, 10.0.0.1', 'REMOTE_ADDR' => '10.0.0.1']) === '203.0.113.9'
+   && stripe_verify_client_ip(['REMOTE_ADDR' => '192.0.2.4']) === '192.0.2.4', 'IP klienta: první z X-Forwarded-For, jinak REMOTE_ADDR');
+// endpoint je tenký obal: vstup se kontroluje dřív, než se načte vendor; v odpovědi není detail chyby ani klíč
+$svw = file_get_contents($repo . '/api/stripe_session_verify.php');
+ok(str_contains($svw, 'stripe_verify_handle(') && !str_contains($svw, "'detail'") && !str_contains($svw, 'license_key')
+   && strpos($svw, 'stripe_verify_input_error(') < strpos($svw, 'require_once $vendorRoot'), 'api/stripe_session_verify.php: obal, špatný vstup → 400 před vendorem');
+$pdSrc = file_get_contents($repo . '/payment-done.html');
+ok(str_contains($pdSrc, "j.payment_status === 'paid' && j.has_license") && str_contains($pdSrc, "'&order=' + encodeURIComponent(orderNo)"),
+   'payment-done.html: úspěch ze shop_status jen s licencí; ověření posílá ?order=');
+
+// ── S3: víc podpisů v1 (rotace webhook secretu) ──
+$sigPay = '{"id":"evt_t654_sig","type":"ping"}';
+$t      = time();
+$good   = hash_hmac('sha256', "$t.$sigPay", $WHSEC);
+$bad1   = hash_hmac('sha256', "$t.$sigPay", 'whsec_stary_t654');
+$bad2   = str_repeat('0', 64);
+ok(stripe_verify_signature($sigPay, "t=$t,v1=$bad1,v1=$good"), 'víc v1: platný jako DRUHÝ → přijato (dřív vyhrál jen poslední)');
+ok(stripe_verify_signature($sigPay, "t=$t,v1=$good,v1=$bad1"), 'víc v1: platný jako PRVNÍ → přijato');
+ok(stripe_verify_signature($sigPay, "t=$t,v1=$bad1,v0=$bad2,v1=$good"), 'v0 mezi nimi nevadí');
+ok(!stripe_verify_signature($sigPay, "t=$t,v1=$bad1,v1=$bad2"), 'žádný v1 nesedí → odmítnuto');
+ok(!stripe_verify_signature($sigPay, "t=$t,v0=$good"), 'jen v0 (i se správnou hodnotou) → odmítnuto');
+ok(stripe_verify_signature($sigPay, "t=$t,v1=" . strtoupper($good)), 'hex velkými písmeny → přijato');
+ok(!stripe_verify_signature($sigPay, "t=$t,v1={$good}zz"), 'poškozený v1 → odmítnuto');
+ok(!stripe_verify_signature($sigPay, "v1=$good"), 'bez t= → odmítnuto');
+$tOld = $t - 600;
+ok(!stripe_verify_signature($sigPay, "t=$tOld,v1=$bad1,v1=" . hash_hmac('sha256', "$tOld.$sigPay", $WHSEC)), 'starý čas i s platným v1 → odmítnuto');
+$oSig   = mkorder($pdo, []);
+$paySig = $jenc(cs_event('checkout.session.completed', ['client_reference_id' => $oSig['order_no'], 'amount_total' => 1598000]));
+$hdr    = "t=$t,v1=" . hash_hmac('sha256', "$t.$paySig", 'whsec_stary_t654') . ',v1=' . hash_hmac('sha256', "$t.$paySig", $WHSEC);
+[$code, $body] = stripe_webhook_handle($pdo, $paySig, $hdr);
+ok($code === 200 && $body === 'OK' && orow($pdo, $oSig['id'])['payment_status'] === 'paid', "webhook během rotace secretu (starý + nový v1) → zpracován (je $code $body)");
+
+// ── S5: platba, kterou objednávka nepotřebovala → poznámka + audit + upozornění JEDNOU ──
+$GLOBALS['MAILS'] = [];
+$o5   = mkorder($pdo, []);
+$pi5a = j_pi();
+$ev5a = cs_event('checkout.session.completed', ['client_reference_id' => $o5['order_no'], 'amount_total' => 1598000, 'payment_intent' => $pi5a]);
+[, $b] = wh_send($ev5a);
+ok($b === 'OK', 'první platba → licence');
+$GLOBALS['MAILS'] = [];
+[, $b] = wh_send($ev5a);
+ok($b === 'already paid' && !$mails('ADMIN-ALERT') && !str_contains((string) orow($pdo, $o5['id'])['notes'], SHOP_PAYMENT_PROBLEM_MARK),
+   'táž platba znovu → already paid, nic nehlásí');
+$ev5b = cs_event('checkout.session.completed', ['client_reference_id' => $o5['order_no'], 'amount_total' => 1598000]);
+$pi5b = $ev5b['data']['object']['payment_intent'];
+$nLic = $licCount();
+[$code, $b] = wh_send($ev5b);
+$al = $mails('ADMIN-ALERT');
+ok($code === 200 && $b === 'already paid · other payment reported' && $licCount() === $nLic, "druhá platba → 200, druhá licence NEvznikla (je $b)");
+ok(count($al) === 1 && str_contains($al[0]['subj'], 'platba navíc') && str_contains($al[0]['subj'], $o5['order_no'])
+   && str_contains($al[0]['text'], $pi5b) && str_contains($al[0]['text'], $pi5a) && str_contains($al[0]['text'], '15 980,00 CZK'),
+   'upozornění dodavateli: obě platby + částka');
+ok(str_contains((string) orow($pdo, $o5['id'])['notes'], SHOP_PAYMENT_PROBLEM_MARK . " [$pi5b]") && $audits('shop_payment_problem', $o5['order_no'] . " · $pi5b") === 1,
+   'poznámka u objednávky + audit');
+wh_send($ev5b);
+ok(count($mails('ADMIN-ALERT')) === 1 && substr_count((string) orow($pdo, $o5['id'])['notes'], SHOP_PAYMENT_PROBLEM_MARK . " [$pi5b]") === 1
+   && $audits('shop_payment_problem', $o5['order_no'] . " · $pi5b") === 1, 'Stripe doručí znovu → žádné další upozornění, poznámka ani audit');
+// vrácená objednávka + nová platba → vrátit; táž (původní) platba → ticho
+$pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'refunded' WHERE id = :id")->execute(['id' => $o5['id']]);
+$GLOBALS['MAILS'] = [];
+[, $b] = wh_send($ev5a);
+ok($b === 'already paid' && !$mails('ADMIN-ALERT'), 'vrácená objednávka + původní platba znovu → ticho');
+[, $b] = wh_send(cs_event('checkout.session.completed', ['client_reference_id' => $o5['order_no'], 'amount_total' => 1598000]));
+$al = $mails('ADMIN-ALERT');
+ok($b === 'already paid · other payment reported' && count($al) === 1 && str_contains($al[0]['text'], 'VRÁCENÁ') && orow($pdo, $o5['id'])['payment_status'] === 'refunded',
+   'vrácená objednávka + nová platba → upozornění vrátit, stav zůstal refunded');
+// upozornění neodejde (chybí adresa dodavatele) → poznámka zůstane a audit to řekne (návratová hodnota se kontroluje)
+$GLOBALS['MAILS'] = [];
+$GLOBALS['ALERT_FAIL'] = true;
+$oNF = mkorder($pdo, []);
+[, $b] = wh_send(cs_event('checkout.session.completed', ['client_reference_id' => $oNF['order_no'], 'amount_total' => 99900]));
+$GLOBALS['ALERT_FAIL'] = false;
+ok($b === 'amount mismatch — not processed' && str_contains((string) orow($pdo, $oNF['id'])['notes'], SHOP_PAYMENT_PROBLEM_MARK)
+   && $audits('shop_payment_problem', $oNF['order_no'] . ' · % · upozornění NEodešlo') === 1, 'upozornění neodešlo → poznámka zůstala, audit „upozornění NEodešlo"');
+$oPP = mkorder($pdo, ['notes' => 'Poznámka zákazníka']);
+$GLOBALS['ALERT_FAIL'] = true;
+$rp1 = shop_payment_problem($pdo, $oPP, 'pi_t654_pp1', 'test', 'n1', 'S', 'T');
+$GLOBALS['ALERT_FAIL'] = false;
+$rp2 = shop_payment_problem($pdo, $oPP, 'pi_t654_pp1', 'test', 'n1', 'S', 'T');
+$rp3 = shop_payment_problem($pdo, $oPP, 'pi_t654_pp2', 'test', 'n2', 'S', 'T');
+ok([$rp1, $rp2, $rp3] === ['not_sent', 'already', 'sent'], "shop_payment_problem: neodesláno → not_sent, táž platba → already, jiná → sent (je $rp1/$rp2/$rp3)");
+ok(str_starts_with((string) orow($pdo, $oPP['id'])['notes'], "Poznámka zákazníka\n" . SHOP_PAYMENT_PROBLEM_MARK . ' [pi_t654_pp1]'), 'poznámka zákazníka zůstala, značka na novém řádku');
+
+// GoPay + vendor (bez živé brány jen zdroj; chování sdílí shop_fulfil_order výše)
+$gcSrc = file_get_contents($repo . '/api/gopay_callback.php');
+ok(str_contains($gcSrc, "AND payment_status IN ('pending', 'failed', 'cancelled')") && str_contains($gcSrc, 'shop_fulfil_failure(') && str_contains($gcSrc, 'http_response_code(500)')
+   && str_contains($gcSrc, "!(\$order['payment_status'] === 'paid' && !empty(\$order['license_id']))"),
+   'GoPay: payment_id jen u nevyřízené, dokončí i „zaplaceno bez licence", selhání → upozornění + 500 (GoPay zopakuje)');
+$vsSrc = file_get_contents($repo . '/vendor/shop.php');
+ok(str_contains($vsSrc, "if (\$res['status'] !== 'issued')") && str_contains($vsSrc, 'PLATBA K VYŘEŠENÍ'), 'vendor: ruční vystavení přes zámek; seznam ukazuje „platba k vyřešení"');
 
 echo "\n" . ($fails === 0 ? "✅ OK" : "❌ CHYBY") . " — $oks prošlo, $fails selhalo\n";
 exit($fails === 0 ? 0 : 1);

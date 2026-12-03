@@ -53,20 +53,33 @@ function vendor_renewal_refund_how(string $actor, array $order): string {
  * 🔒 v3.0.650 — licenci, kterou prodloužit nejde (vendor_renewal_skip_reason), NEZMĚNÍ a vrátí
  *   ['skipped' => důvod, …]: objednávka se jen sváže (idempotence), zákazník nedostane „Prodlouženo do …"
  *   a dodavateli přijde upozornění vrátit platbu.
+ * 🔒 v3.0.654 — $claim = ['payment_id' => …] (platební brány přes shop_fulfil_order): objednávku zároveň označí
+ *   jako zaplacenou, a to ve STEJNÉ transakci; 'claimed' ve výsledku = tohle volání ji zabralo (GA4 jen jednou).
+ *   Vrácenou objednávku nechá být (null). Bez $claim (vendor „zaplaceno") beze změny.
  */
-function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system'): ?array {
+function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system', ?array $claim = null): ?array {
     $renewId = (int) ($order['renew_license_id'] ?? 0);
     if ($renewId <= 0) return null;
     if (!empty($order['license_id'])) return null;           // už prodlouženo (idempotence)
     $months = max(1, (int) ($order['rental_months'] ?? 1));
 
     $skip = null;
+    $claimed = false;
     $pdo->beginTransaction();
     try {
         // zámek objednávky — souběh callbacku a ručního „zaplaceno" nesmí prodloužit dvakrát
-        $st = $pdo->prepare("SELECT license_id FROM vendor_shop_orders WHERE id = :id FOR UPDATE");
+        $st = $pdo->prepare("SELECT license_id, payment_status FROM vendor_shop_orders WHERE id = :id FOR UPDATE");
         $st->execute(['id' => $order['id']]);
-        if ((int) $st->fetchColumn() > 0) { $pdo->commit(); return null; }
+        $cur = $st->fetch(PDO::FETCH_ASSOC);
+        if (!$cur || (int) $cur['license_id'] > 0) { $pdo->commit(); return null; }
+        // 🔒 v3.0.654 — $claim (platební brána, viz shop_fulfil_order): zabrání objednávky ve STEJNÉ transakci
+        //   jako prodloužení → nikdy „zaplaceno, ale neprodlouženo" (dřív zabrání commitnulo samo a když prodloužení
+        //   spadlo, další pokusy brány objednávku přeskočily). Zabere nevyřízenou; zaplacenou bez prodloužení
+        //   (starší výpadek) dokončí; vrácenou nechá být.
+        if ($claim !== null) {
+            $claimed = in_array($cur['payment_status'], ['pending', 'failed', 'cancelled'], true);
+            if (!$claimed && $cur['payment_status'] !== 'paid') { $pdo->commit(); return null; }
+        }
         $lk = $pdo->prepare("SELECT expires_at, status FROM vendor_licenses WHERE id = :id FOR UPDATE");
         $lk->execute(['id' => $renewId]);
         $skip = vendor_renewal_skip_reason($lk->fetch() ?: null);
@@ -76,14 +89,20 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system'):
                     status = 'active'
                 WHERE id = :id AND expires_at IS NOT NULL AND status <> 'revoked'")->execute(['m' => $months, 'id' => $renewId]);
         }
+        $paidSql = '';
+        $paidPar = [];
+        if ($claimed) {
+            $paidSql = ", payment_status = 'paid', paid_at = NOW()";
+            if (isset($claim['payment_id'])) { $paidSql .= ', payment_id = :pid'; $paidPar['pid'] = (string) $claim['payment_id']; }
+        }
         if ($skip === null) {
-            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid WHERE id = :oid")
-                ->execute(['lid' => $renewId, 'oid' => $order['id']]);
+            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid$paidSql WHERE id = :oid")
+                ->execute(['lid' => $renewId, 'oid' => $order['id']] + $paidPar);
         } else {
             // v3.0.650 — trvalá stopa u objednávky (vendor ji vidí v seznamu i detailu, i když e-mail neodejde)
-            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, notes = CONCAT_WS(:sep, NULLIF(notes, ''), :mark) WHERE id = :oid")
+            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, notes = CONCAT_WS(:sep, NULLIF(notes, ''), :mark)$paidSql WHERE id = :oid")
                 ->execute(['lid' => $renewId, 'oid' => $order['id'], 'sep' => "\n",
-                           'mark' => VENDOR_RENEWAL_SKIP_MARK . ': ' . vendor_renewal_skip_text($skip) . '. Vyřešit platbu (vrátit).']);
+                           'mark' => VENDOR_RENEWAL_SKIP_MARK . ': ' . vendor_renewal_skip_text($skip) . '. Vyřešit platbu (vrátit).'] + $paidPar);
         }
         $pdo->commit();
     } catch (Throwable $e) {
@@ -121,7 +140,7 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system'):
             vendor_audit($pdo, ['username' => $actor], 'shop_renew_skipped', ['id' => $renewId, 'months' => 0],
                          (string) $order['order_no'] . ' · ' . $skip);
         }
-        return ['months' => 0, 'expires_at' => $licRow['expires_at'] ?? null, 'license' => $licRow, 'skipped' => $skip];
+        return ['months' => 0, 'expires_at' => $licRow['expires_at'] ?? null, 'license' => $licRow, 'skipped' => $skip, 'claimed' => $claimed];
     }
     $newExp = !empty($licRow['expires_at']) ? date('j. n. Y', strtotime($licRow['expires_at'])) : '';
     $isRental = !empty($licRow['rental']);
@@ -151,5 +170,5 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system'):
     if (function_exists('vendor_audit')) {
         vendor_audit($pdo, ['username' => $actor], 'shop_renew_paid', ['id' => $renewId, 'months' => $months], (string) $order['order_no']);
     }
-    return ['months' => $months, 'expires_at' => $licRow['expires_at'] ?? null, 'license' => $licRow];
+    return ['months' => $months, 'expires_at' => $licRow['expires_at'] ?? null, 'license' => $licRow, 'claimed' => $claimed];
 }

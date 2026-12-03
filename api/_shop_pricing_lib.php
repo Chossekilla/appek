@@ -11,6 +11,10 @@
  *
  * v3.0.650 — i VYSTAVENÍ licence po platbě: shop_claim_paid() + shop_issue_licence() pro všechny
  * 4 cesty (gopay_callback, stripe_webhook, stripe_session_verify, vendor/shop.php). Koupě = navždy.
+ * v3.0.654 — ty 4 cesty volají shop_fulfil_order(): zabrání + vystavení v JEDNÉ transakci (dřív mohla
+ * zůstat „zaplacená objednávka bez licence", kterou další pokusy přeskočily), maily až po COMMITu
+ * (shop_fulfil_notify), selhání → upozornění dodavateli (shop_fulfil_failure), nepřiřazená platba →
+ * poznámka + upozornění jednou (shop_payment_problem).
  */
 
 /**
@@ -179,13 +183,199 @@ function shop_issue_licence(PDO $pdo, array $order, string $note, ?int $issuedBy
     $free = strtolower(trim((string) ($order['free_package'] ?? '')));
     if ($free !== '') {
         try {
-            shop_pricing_ensure_cols($pdo);
+            shop_pricing_ensure_cols($pdo);   // v transakci shop_fulfil_order už proběhla PŘED BEGIN → tady nic nemění
             $pdo->prepare("UPDATE vendor_licenses SET free_package = :f WHERE id = :id")
                 ->execute(['f' => $free, 'id' => $licenseId]);
-        } catch (Throwable $e) { error_log('shop_issue_licence free_package: ' . $e->getMessage()); }
+        } catch (Throwable $e) {
+            // v3.0.654 — v transakci chybu NEspolknout: deadlock / timeout v MySQL vrací celou transakci
+            //   a pokračovat by znamenalo zapsat objednávce licenci, která neexistuje
+            if ($pdo->inTransaction()) throw $e;
+            error_log('shop_issue_licence free_package: ' . $e->getMessage());
+        }
     }
 
     $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, license_key = :lk WHERE id = :id")
         ->execute(['lid' => $licenseId, 'lk' => $key, 'id' => $order['id']]);
     return ['id' => $licenseId, 'key' => $key];
+}
+
+/**
+ * 🔒 v3.0.654 — ZAPLACENÁ objednávka → licence ATOMICKY: zabrání i vystavení v JEDNÉ transakci.
+ *   Dřív shop_claim_paid() zapsal „paid" hned (autocommit) a licence se vkládala až potom. Když vložení
+ *   spadlo (výpadek DB, timeout, zabitý proces), zůstala objednávka zaplacená BEZ licence: Stripe retry,
+ *   ověření po návratu i GoPay ji pak přeskočily jako „already paid", zákazník klíč nedostal a nikdo to nevěděl.
+ *   Teď je objednávka buď zaplacená I s licencí, nebo se nezměnilo nic a další pokus brány ji dokončí.
+ *   Dokončí i starší „zaplaceno bez licence" (výpadek před 3.0.654, ruční „zaplaceno" bez vygenerování).
+ *
+ * Volat AŽ po ověření platby (podpis, objednávka, částka, měna). Prodloužení (renew_license_id) jde přes
+ * vendor_apply_renewal() se zabráním ve stejné transakci. E-maily, GA4 a notifikace tady NEjsou — ty pošle
+ * shop_fulfil_notify() až po COMMITu. Výjimku propouští (nic se nezapsalo) → volající: shop_fulfil_failure().
+ *
+ * $actor = kdo platbu potvrdil (stripe_webhook | stripe_session_verify | gopay_callback | login dodavatele).
+ * Vrací ['status', 'order' (řádek po změně), 'claimed' (TOHLE volání přepnulo na zaplaceno → GA4 jen jednou),
+ *        'repaired' (dokončeno „zaplaceno bez licence"), …]; status:
+ *   'issued'          — vystavená licence (+ 'license_id', 'license_key')
+ *   'license_exists'  — objednávka licenci už měla (zrušená po vystavení a znovu zaplacená) → jen zaplaceno
+ *   'renewed'         — prodloužení provedeno (+ 'renewal' = výsledek vendor_apply_renewal)
+ *   'renewal_skipped' — prodloužit nejde (licence navždy / odvolaná / smazaná) → dodavatel vrátí platbu
+ *   'done'            — není co dokončit (zaplacená s licencí, vrácená, vyřízená jinou cestou)
+ *   'missing'         — objednávka neexistuje
+ */
+function shop_fulfil_order(PDO $pdo, int $orderId, ?string $paymentId, string $note, string $actor, ?int $issuedById = null): array {
+    $out = ['status' => 'done', 'order' => null, 'claimed' => false, 'repaired' => false];
+    // DDL (runtime migrace sloupců) v MySQL implicitně COMMITne otevřenou transakci → vždy PŘED BEGIN
+    shop_pricing_ensure_cols($pdo);
+
+    $rd = $pdo->prepare("SELECT * FROM vendor_shop_orders WHERE id = :id");
+    $rd->execute(['id' => $orderId]);
+    $order = $rd->fetch(PDO::FETCH_ASSOC);
+    if (!$order) return ['status' => 'missing'] + $out;
+
+    // ── prodloužení: zabrání + prodloužení v transakci vendor_apply_renewal (zamyká objednávku i licenci)
+    if ((int) ($order['renew_license_id'] ?? 0) > 0) {
+        if (!function_exists('vendor_apply_renewal')) require_once dirname(__DIR__) . '/vendor/_renewal.php';
+        $res = vendor_apply_renewal($pdo, $order, $actor, ['payment_id' => $paymentId]);
+        $rd->execute(['id' => $orderId]);
+        $order = $rd->fetch(PDO::FETCH_ASSOC) ?: $order;
+        if (!$res) return ['order' => $order] + $out;          // už provedeno jinou cestou / vrácená objednávka
+        return ['status' => !empty($res['skipped']) ? 'renewal_skipped' : 'renewed', 'order' => $order, 'renewal' => $res,
+                'claimed' => !empty($res['claimed']), 'repaired' => empty($res['claimed'])];
+    }
+
+    $pdo->beginTransaction();
+    try {
+        // zámek objednávky — souběžná notifikace téže platby (Stripe retry, webhook ∥ ověření, GoPay) čeká tady
+        $lk = $pdo->prepare("SELECT * FROM vendor_shop_orders WHERE id = :id FOR UPDATE");
+        $lk->execute(['id' => $orderId]);
+        $order  = $lk->fetch(PDO::FETCH_ASSOC) ?: [];
+        $status = (string) ($order['payment_status'] ?? '');
+        $claim  = in_array($status, ['pending', 'failed', 'cancelled'], true);   // 'refunded' se znovu nezabere
+        $repair = $status === 'paid' && empty($order['license_id']);
+        if (!$claim && !$repair) {
+            $pdo->commit();
+            return ['order' => $order ?: null] + $out;
+        }
+        if ($claim) {
+            $pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'paid', paid_at = NOW()"
+                        . ($paymentId !== null ? ', payment_id = :pid' : '') . ' WHERE id = :id')
+                ->execute(['id' => $orderId] + ($paymentId !== null ? ['pid' => $paymentId] : []));
+            $order['payment_status'] = 'paid';
+            if ($paymentId !== null) $order['payment_id'] = $paymentId;
+        }
+        if (!empty($order['license_id'])) {           // jen u zabrání: zrušená po vystavení a znovu zaplacená
+            $pdo->commit();
+            return ['status' => 'license_exists', 'order' => $order, 'claimed' => true, 'repaired' => false];
+        }
+        $lic = shop_issue_licence($pdo, $order, $note, $issuedById);   // INSERT licence + svázání — v TÉTO transakci
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+    $order['license_id']  = $lic['id'];
+    $order['license_key'] = $lic['key'];
+    return ['status' => 'issued', 'order' => $order, 'claimed' => $claim, 'repaired' => $repair,
+            'license_id' => $lic['id'], 'license_key' => $lic['key']];
+}
+
+/**
+ * 📬 v3.0.654 — po COMMITu shop_fulfil_order(): GA4 (jen když TOHLE volání objednávku zabralo), e-mail s klíčem,
+ *   notifikace dodavateli a audit (jen u nově vystavené licence; prodloužení posílá e-maily samo ve vendor_apply_renewal).
+ *   Nic z toho nesmí shodit odpověď bráně — licence už je zapsaná. Vrací, zda odešel e-mail s klíčem.
+ */
+function shop_fulfil_notify(PDO $pdo, array $res, string $actor, string $auditAction = 'shop_auto_paid'): bool {
+    $order = $res['order'] ?? null;
+    if (!$order) return false;
+    if (!empty($res['claimed'])) {
+        try {
+            // 📈 serverové GA4 (nezávislé na souhlasu/prohlížeči) — každý prodej se započítá právě jednou
+            if (!function_exists('ga4_mp_purchase')) require_once __DIR__ . '/_ga4_mp.php';
+            ga4_mp_purchase($order);
+        } catch (Throwable $e) { error_log("shop_fulfil_notify ga4 ($actor): " . $e->getMessage()); }
+    }
+    if (($res['status'] ?? '') !== 'issued') return false;
+
+    $emailOk = false;
+    try {
+        $tpl = vendor_mail_template_license([
+            'customer_name'  => $order['customer_name'],
+            'customer_email' => $order['customer_email'],
+            'license_key'    => $res['license_key'],
+        ], $order);
+        // klíč NE do předmětu (dřív ho tam dávalo stripe_session_verify) — předmět vidí náhledy a notifikace
+        $emailOk = (bool) vendor_send_mail($order['customer_email'], '🔑 Vaše APPEK licence je připravená', $tpl['html'], $tpl['text']);
+    } catch (Throwable $e) { error_log("shop_fulfil_notify mail ($actor): " . $e->getMessage()); }
+    try {
+        if (function_exists('vendor_send_admin_notification')) {
+            vendor_send_admin_notification($order, ['license_key' => $res['license_key']], 'payment');
+        }
+    } catch (Throwable $e) { error_log("shop_fulfil_notify admin ($actor): " . $e->getMessage()); }
+    if (function_exists('vendor_audit')) {
+        vendor_audit($pdo, ['username' => $actor], $auditAction,
+                     ['id' => $res['license_id'], 'license_key' => $res['license_key']], (string) $order['order_no']);
+    }
+    return $emailOk;
+}
+
+/**
+ * 🔔 v3.0.654 — vystavení licence po přijaté platbě SPADLO (výjimka v transakci → nic se nezapsalo, objednávka
+ *   zůstala, jak byla). Další pokus brány (Stripe opakuje webhook, GoPay notifikaci, zákazník obnoví děkovnou
+ *   stránku) ji dokončí — dodavatel ale musí vědět, že se něco děje. Upozornění max. 1× za 6 h na objednávku
+ *   (Stripe opakuje desítkykrát). Volající pak odpoví chybou (500), aby brána zkusila znovu.
+ */
+function shop_fulfil_failure(PDO $pdo, array $order, string $actor, Throwable $e): void {
+    $orderNo = (string) ($order['order_no'] ?? '?');
+    error_log("shop_fulfil_order ($actor) order=$orderNo SELHALO: " . $e->getMessage());
+    $first = true;
+    try {
+        $q = $pdo->prepare("SELECT COUNT(*) FROM vendor_audit_log WHERE action = 'shop_fulfil_failed' AND details = :d
+                             AND created_at > DATE_SUB(NOW(), INTERVAL 6 HOUR)");
+        $q->execute(['d' => $orderNo]);
+        $first = (int) $q->fetchColumn() === 0;
+    } catch (Throwable $e2) { /* DB nedostupná → upozorni i tak */ }
+    if (function_exists('vendor_audit')) vendor_audit($pdo, ['username' => $actor], 'shop_fulfil_failed', null, $orderNo);
+    if (!$first) return;
+    $sent = false;
+    try {
+        $sent = function_exists('vendor_send_admin_alert') && vendor_send_admin_alert(
+            'APPEK — licence se po platbě nevystavila (' . $orderNo . ')',
+            'Objednávka ' . $orderNo . ' (' . number_format((float) ($order['total_kc'] ?? 0), 0, ',', ' ') . " Kč): platba přišla ($actor), "
+            . "ale vystavení licence selhalo:\n" . $e->getMessage() . "\n\n"
+            . 'Nic se nezapsalo, takže další pokus platební brány objednávku dokončí sám (Stripe i GoPay to zkoušejí znovu). '
+            . 'Pokud objednávka ve vendoru do hodiny nemá licenci, vystav ji ručně (Objednávky → Vygenerovat licenci).');
+    } catch (Throwable $e3) { error_log('shop_fulfil_failure alert: ' . $e3->getMessage()); }
+    if (!$sent) error_log("shop_fulfil_failure: upozornění dodavateli se NEodeslalo · order=$orderNo");
+}
+
+/** Značka v poznámce objednávky: platba, kterou musí dodavatel vyřešit (vrátit / zkontrolovat). Ukazuje ji vendor/shop.php. */
+const SHOP_PAYMENT_PROBLEM_MARK = '⚠️ PLATBA K VYŘEŠENÍ';
+
+/**
+ * 🔔 v3.0.654 — platba, kterou systém NEpřiřadil (nesedí částka / měna, další platba k zaplacené, vrácené nebo
+ *   už vystavené objednávce): poznámka + audit k objednávce a upozornění dodavateli — JEDNOU na objednávku a platbu
+ *   (opakované doručení, obnovení děkovné stránky ani souběh webhook ∥ ověření už nic dalšího nepošlou).
+ *   Poznámka zůstane, i když e-mail neodejde (chybí adresa dodavatele) — dřív se výsledek upozornění zahazoval.
+ * Vrací 'sent' | 'not_sent' | 'already' (stejná platba už zapsaná dřív).
+ */
+function shop_payment_problem(PDO $pdo, array $order, string $paymentId, string $actor, string $note, string $subject, string $text): string {
+    $orderNo = (string) ($order['order_no'] ?? '');
+    $tag     = SHOP_PAYMENT_PROBLEM_MARK . ' [' . ($paymentId !== '' ? $paymentId : '—') . ']';
+    try {
+        // první zápis vyhrává (atomicky i při souběhu) → upozornění jen jednou
+        $up = $pdo->prepare("UPDATE vendor_shop_orders SET notes = CONCAT_WS(:sep, NULLIF(notes, ''), :line)
+                              WHERE id = :id AND LOCATE(:tag, COALESCE(notes, '')) = 0");
+        $up->execute(['sep' => "\n", 'line' => $tag . ' ' . date('j. n. Y H:i') . ': ' . $note, 'id' => $order['id'] ?? 0, 'tag' => $tag]);
+        if ($up->rowCount() !== 1) return 'already';
+    } catch (Throwable $e) { error_log("shop_payment_problem note ($actor) $orderNo: " . $e->getMessage()); }
+    $sent = false;
+    try {
+        $sent = function_exists('vendor_send_admin_alert') && vendor_send_admin_alert($subject, $text);
+    } catch (Throwable $e) { error_log("shop_payment_problem alert ($actor): " . $e->getMessage()); }
+    if (!$sent) error_log("shop_payment_problem: upozornění dodavateli se NEodeslalo ($actor) · order=$orderNo — poznámka u objednávky zůstává");
+    // audit až po pokusu o e-mail → v historii je vidět i to, že upozornění neodešlo (chybí adresa dodavatele)
+    if (function_exists('vendor_audit')) {
+        vendor_audit($pdo, ['username' => $actor], 'shop_payment_problem', null,
+                     $orderNo . ' · ' . ($paymentId !== '' ? $paymentId : '—') . ($sent ? '' : ' · upozornění NEodešlo'));
+    }
+    return $sent ? 'sent' : 'not_sent';
 }

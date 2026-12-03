@@ -234,7 +234,8 @@ function firePurchaseConversion(orderNo, valueCzk) {
       const r = await fetch('/api/shop_status.php?order=' + encodeURIComponent(orderNo));
       if (r.ok) {
         const j = await r.json();
-        if (j.payment_status === 'paid') { renderSuccess(); firePurchaseConversion(orderNo, j.total_kc); return; }
+        // v3.0.654 — úspěch až s licencí: „paid" bez license_id = vystavení ještě běží / spadlo (brána ho zopakuje)
+        if (j.payment_status === 'paid' && j.has_license) { renderSuccess(); firePurchaseConversion(orderNo, j.total_kc); return; }
         if (j.payment_status === 'cancelled' || j.payment_status === 'failed') {
           renderError(t.e_body); return;
         }

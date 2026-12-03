@@ -59,8 +59,9 @@ if (!$order) {
     exit;
 }
 
-// Zaktualizuj payment_id v order
-$pdo->prepare("UPDATE vendor_shop_orders SET payment_id = :pid WHERE id = :id")
+// Zaktualizuj payment_id v NEvyřízené objednávce. 🔒 v3.0.654 — zaplacenou / vrácenou nepřepisovat: payment_id
+//   je platba, která ji zaplatila (podle něj Stripe ověření i webhook poznají „tutéž platbu" a jinou nahlásí).
+$pdo->prepare("UPDATE vendor_shop_orders SET payment_id = :pid WHERE id = :id AND payment_status IN ('pending', 'failed', 'cancelled')")
     ->execute(['pid' => $paymentId, 'id' => $order['id']]);
 
 // 🔒 v3.0.353 — ověř ČÁSTKU (jinak: zaplatit míň, dostat licenci na drahý balíček)
@@ -86,59 +87,29 @@ if ($status['state'] === 'PAID' && $_paidCur !== '' && $_paidCur !== 'CZK') {
     exit;
 }
 
-// Stav PAID → označit zaplaceno + vygenerovat licenci + odeslat e-mail
-if ($status['state'] === 'PAID' && $order['payment_status'] !== 'paid') {
-    // 🔒 v3.0.650 — objednávku zabere jen JEDNA notifikace (souběh dřív = 2 licence, od v648 obě navždy)
+// Stav PAID → zaplaceno + licence (nebo prodloužení) + e-mail
+//   🔒 v3.0.654 — zabrání i vystavení ATOMICKY přes shop_fulfil_order() (dřív shop_claim_paid zapsal „paid" sám
+//   a když vystavení spadlo, další notifikace objednávku přeskočily → zaplaceno bez licence). Dokončí i starší
+//   „zaplaceno bez licence". Prodloužení (my.appek.cz) jde přes vendor_apply_renewal() ve stejné transakci —
+//   typ licence se NEMĚNÍ; licence navždy / odvolaná / smazaná se neprodlouží → dodavatel vrátí platbu.
+if ($status['state'] === 'PAID' && !($order['payment_status'] === 'paid' && !empty($order['license_id']))) {
     require_once __DIR__ . '/_shop_pricing_lib.php';
-    if (!shop_claim_paid($pdo, (int) $order['id'])) {
-        echo "OK · already paid\n";
+    try {
+        $res = shop_fulfil_order($pdo, (int) $order['id'], $paymentId, "Auto-generated z GoPay · order {$order['order_no']}", 'gopay_callback');
+    } catch (Throwable $e) {
+        shop_fulfil_failure($pdo, $order, 'gopay_callback', $e);   // upozornění dodavateli (max 1× za 6 h)
+        http_response_code(500);                                    // nic se nezapsalo → další notifikace dokončí
+        echo "server error\n";
         exit;
     }
-    $order['payment_status'] = 'paid';
-
-    // 📈 Serverové GA4 měření (nezávislé na souhlasu/prohlížeči) — každý prodej se započítá (i pronájem)
-    require_once __DIR__ . '/_ga4_mp.php';
-    ga4_mp_purchase($order);
-
-    // 🆕 PRODLOUŽENÍ (my.appek.cz): objednávka s renew_license_id → posuň expiraci STÁVAJÍCÍ licence.
-    //   v3.0.597 — sdílená vendor_apply_renewal() (i pro převod přes vendor „zaplaceno"); typ licence
-    //   se NEMĚNÍ (dřív natvrdo rental=1 → roční licence by se prodloužením změnila na pronájem).
-    //   v3.0.650 — licence navždy / odvolaná / smazaná se neprodlouží (skipped) → dodavatel dostane upozornění vrátit platbu.
-    if ((int) ($order['renew_license_id'] ?? 0) > 0) {
-        require_once $vendorRoot . '/_renewal.php';
-        $res = vendor_apply_renewal($pdo, $order, 'gopay_callback');
-        echo 'OK · paid · renewal ' . (!$res ? 'already applied'
-            : (!empty($res['skipped']) ? 'NOT applied (' . $res['skipped'] . ' — refund)' : 'extended ' . $res['months'] . 'm')) . "\n";
-        exit;
-    }
-
-    // Auto-generate licence (jen pokud ještě není) — v3.0.650 sdílené vystavení: koupě navždy, pronájem s datem
-    if (empty($order['license_id'])) {
-        $lic = shop_issue_licence($pdo, $order, "Auto-generated z GoPay · order {$order['order_no']}");
-        $licenseId = $lic['id'];
-        $key = $lic['key'];
-
-        // Auto-email
-        try {
-            $tpl = vendor_mail_template_license([
-                'customer_name'  => $order['customer_name'],
-                'customer_email' => $order['customer_email'],
-                'license_key'    => $key,
-            ], $order);
-            vendor_send_mail(
-                $order['customer_email'],
-                '🔑 Vaše APPEK licence je připravená',
-                $tpl['html'], $tpl['text']
-            );
-        } catch (Throwable $e) { error_log('gopay_callback mail: ' . $e->getMessage()); }
-
-        // 🆕 Admin notifikace o PŘIJATÉ PLATBĚ (dřív se nikde nevolala → adminovi maily nechodily)
-        try { vendor_send_admin_notification($order, ['license_key' => $key], 'payment'); }
-        catch (Throwable $e) { error_log('gopay_callback admin-notif: ' . $e->getMessage()); }
-
-        vendor_audit($pdo, ['username' => 'gopay_callback'], 'shop_auto_paid', ['id' => $licenseId, 'license_key' => $key], $order['order_no']);
-    }
-    echo "OK · paid · license generated\n";
+    shop_fulfil_notify($pdo, $res, 'gopay_callback');               // GA4 (jen při zabrání), e-mail, notifikace, audit
+    echo match ($res['status']) {
+        'issued'          => 'OK · paid · license generated',
+        'license_exists'  => 'OK · paid · license already issued',
+        'renewed'         => 'OK · paid · renewal extended ' . (int) ($res['renewal']['months'] ?? 0) . 'm',
+        'renewal_skipped' => 'OK · paid · renewal NOT applied (' . ($res['renewal']['skipped'] ?? '?') . ' — refund)',
+        default           => 'OK · already paid',
+    } . "\n";
     exit;
 }
 
