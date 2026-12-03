@@ -2,11 +2,18 @@
 // Přihlášení: demo login je předvyplněný → jen klik na „Přihlásit se" (heslo se nepíše).
 const { webkit, devices } = require('playwright');
 const BASE = process.env.BASE || 'https://demo.appek.cz';
+// 🆕 v3.0.655 (L9) — lokální / LAN cíl (localhost, 127.x, ::1, privátní IPv4, host bez tečky, *.local/.lan/.test/…)
+const IS_LOCAL = (() => { try { const h = new URL(BASE).hostname.replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || !h.includes('.') || (/^[\d.]+$/.test(h) && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h))
+    || /\.(localhost|local|lan|test|internal|home\.arpa)$/.test(h); } catch (e) { return false; } })();
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 (async () => {
   const browser = await webkit.launch();
   const ctx = await browser.newContext({ ...devices['iPhone 13'] });
+  // 🆕 v3.0.655 (L9) — lokální cíl: licenční heartbeat adminu nesmí jít na ostrého dodavatele → mock odpověď
+  if (IS_LOCAL) await ctx.route('**/api/license_heartbeat.php', r => r.fulfill({ status: 200, contentType: 'application/json',
+    body: JSON.stringify({ status: 'disabled', dev: true, full_lock: false, enforce_ok: true }) }));
   // PINNED=1 → mobilní připnuté menu (rail místo bottom-nav) jako má uživatel na iPhonu
   if (process.env.PINNED) await ctx.addInitScript(() => { try { localStorage.setItem('sidebarPinned', '1'); } catch (e) {} });
   const page = await ctx.newPage();

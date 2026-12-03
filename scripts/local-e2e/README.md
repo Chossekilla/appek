@@ -2,7 +2,7 @@
 
 Běží proti LOKÁLNÍ instalaci (DB `appek`, XAMPP), ne proti demu (náhledový účet na demu nic neuloží).
 
-    /Applications/XAMPP/xamppfiles/bin/php -S 127.0.0.1:8765 -t ~/projects/appek.cz &
+    APPEK_HEARTBEAT_DISABLED=1 /Applications/XAMPP/xamppfiles/bin/php -S 127.0.0.1:8765 -t ~/projects/appek.cz &
     T_EMAIL=<lokální admin> T_PASS=<heslo> python3 scripts/local-e2e/test_pickup.py   # vyzvednutí: 26 kontrol
     T_EMAIL=… T_PASS=… python3 scripts/local-e2e/test_rozvoz.py                      # kurýr + rozvoz + Wolt webhook: 21 kontrol
     T_EMAIL=… T_PASS=… python3 scripts/local-e2e/test_web_objednavky.py              # online objednávky /objednat/: 32 kontrol (sám zapne+obnoví Restauraci)

@@ -70,10 +70,96 @@
     if (ct.includes('application/json')) data = await r.json();
     else data = { error: await r.text() };
     if (!r.ok) {
+      // 🆕 v3.0.655 (L2) — appka zamčená licencí (402 pronájem / 423 blokace) → ověřit u dodavatele;
+      //   odemčeno = požadavek 1× zopakovat, jinak zámková obrazovka s důvodem
+      if ((r.status === 402 || r.status === 423) && data && data.license_lock) {
+        const lic = await licenseRecheck(false);
+        if (!opts._licRetry && licenseUnlocked(lic)) return api(path, Object.assign({}, opts, { _licRetry: true }));
+        showLicenseLock(r.status, data, lic);
+      }
       const msg = (data && (data.error || data.message)) || ('HTTP ' + r.status);
       throw new Error(msg);
     }
     return data;
+  }
+
+  // ─── 🆕 v3.0.655 (L2) Licence: ověření u dodavatele + zámková obrazovka pokladny ────
+  //   Pokladna dřív licenci nikdy neobnovila → zaplacená (LAN) kasa zůstala zamčená, dokud někdo neotevřel
+  //   admin. license_heartbeat.php smí v zámku volat i POS účet (server throttluje 60 s). Obrazovka odliší
+  //   offline (server nedostupný) od nezaplaceno (server potvrdil) a od blokace / starého klíče.
+  let _licP = null, _licDoneAt = 0, _licTimer = null, _licLast = { status: 402, data: {} };
+  function licenseRecheck(force) {
+    if (_licP && (_licDoneAt === 0 || (!force && Date.now() - _licDoneAt < 5000))) return _licP;   // souběžná volání → 1 ověření
+    _licDoneAt = 0;
+    const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
+    if (CFG.csrfToken) headers['X-CSRF-Token'] = CFG.csrfToken;
+    _licP = fetch(CFG.apiBase + 'license_heartbeat.php', { method: 'POST', headers, body: '{}', credentials: 'same-origin' })
+      .then(r => r.json().catch(() => null), () => null)
+      .then(res => { _licDoneAt = Date.now(); return res; });
+    return _licP;
+  }
+  function licenseUnlocked(lic) {
+    if (!lic) return false;
+    if (lic.error === 'admin only') return true;   // ne-admin mimo zámek = mezitím odemčeno (jiné zařízení / admin)
+    if (lic.error || ['unreachable', 'pirate', 'disabled'].includes(lic.status)) return false;
+    return lic.full_lock === false && lic.enforce_ok !== false;
+  }
+  function licenseLockInfo(httpStatus, lic) {
+    if (!lic || lic.status === 'unreachable') return { kind: 'offline', link: false, title: 'Licenci teď nejde ověřit (offline)',
+      text: 'Pokladna je zamčená podle posledního ověření licence a licenční server teď není dostupný. Zkontrolujte připojení k internetu a klepněte na „Zkusit znovu". Je-li pronájem zaplacený, pokladna se po spojení sama odemkne.' };
+    if (lic.error && lic.error !== 'admin only') return { kind: 'error', link: false, title: 'Ověření licence selhalo', text: String(lic.message || lic.error) };
+    if (lic.status === 'disabled') return { kind: 'disabled', link: false, title: 'Ověřování licence je vypnuté',
+      text: 'Na této lokální instalaci je heartbeat vypnutý (APPEK_HEARTBEAT_DISABLED), stav licence se proto nemění.' };
+    if (lic.status === 'superseded' || lic.key_superseded) return { kind: 'key', link: false, title: 'Starý licenční klíč',
+      text: 'Dodavatel vydal nový licenční klíč. Vložte ho v administraci (Nastavení → Licence) a pak klepněte na „Zkusit znovu".' };
+    if (lic.status === 'pirate' || httpStatus === 423 || lic.enforce_ok === false) return { kind: 'blocked', link: false, title: 'Licence je zablokovaná',
+      text: String(lic.message || 'Licence APPEK je zablokovaná.') + ' Kontaktujte dodavatele nebo vložte platný klíč v administraci.' };
+    if (lic.full_lock === true) return { kind: 'unpaid', link: true, title: 'Pronájem není zaplacený',
+      text: 'Licenční server potvrdil, že pronájem APPEK vypršel a není uhrazený (nezaplaceno). Prodlužte ho na my.appek.cz a pak klepněte na „Zkusit znovu".' };
+    return { kind: 'locked', link: true, title: 'Pokladna je zamčená', text: 'Licence APPEK teď neumožňuje prodej. Klepněte na „Zkusit znovu".' };
+  }
+  function showLicenseLock(httpStatus, data, lic) {
+    _licLast = { status: httpStatus, data: data || {} };
+    const info = licenseLockInfo(httpStatus, lic);
+    let ov = document.getElementById('pos-license-lock');
+    if (!ov) {
+      ov = document.createElement('div');
+      ov.id = 'pos-license-lock';
+      ov.setAttribute('role', 'alertdialog');
+      ov.setAttribute('aria-modal', 'true');
+      ov.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(15,23,42,.94);display:flex;align-items:center;justify-content:center;padding:16px';
+      const card = document.createElement('div');
+      card.style.cssText = 'background:#fff;color:#111827;max-width:460px;width:100%;border-radius:14px;padding:22px 20px;box-shadow:0 20px 50px rgba(0,0,0,.35);text-align:center';
+      const t = document.createElement('div'); t.id = 'pos-license-lock-title'; t.style.cssText = 'font-size:19px;font-weight:700;margin-bottom:10px';
+      const p = document.createElement('div'); p.id = 'pos-license-lock-text'; p.style.cssText = 'font-size:14.5px;line-height:1.5;color:#374151;margin-bottom:16px';
+      const a = document.createElement('a'); a.id = 'pos-license-lock-link'; a.href = 'https://my.appek.cz'; a.target = '_blank'; a.rel = 'noopener';
+      a.textContent = 'Prodloužit na my.appek.cz →';
+      a.style.cssText = 'display:inline-block;margin:0 6px 8px;padding:10px 16px;border-radius:10px;background:#0071e3;color:#fff;text-decoration:none;font-weight:600;font-size:14px';
+      const b = document.createElement('button'); b.id = 'pos-license-lock-retry'; b.type = 'button'; b.textContent = 'Zkusit znovu';
+      b.style.cssText = 'margin:0 6px 8px;padding:10px 16px;border-radius:10px;border:1px solid #d1d5db;background:#f9fafb;color:#111827;font-weight:600;font-size:14px;cursor:pointer';
+      b.onclick = () => licenseLockRetry(true);
+      const m = document.createElement('div'); m.id = 'pos-license-lock-msg'; m.style.cssText = 'font-size:12.5px;color:#6b7280;min-height:16px';
+      card.append(t, p, a, b, m);
+      ov.appendChild(card);
+      document.body.appendChild(ov);
+    }
+    ov.dataset.kind = info.kind;
+    document.getElementById('pos-license-lock-title').textContent = info.title;
+    document.getElementById('pos-license-lock-text').textContent = info.text;
+    document.getElementById('pos-license-lock-link').style.display = info.link ? '' : 'none';
+    // po zaplacení na jiném zařízení se pokladna odemkne sama (bez klepnutí) — jen když je karta vidět
+    if (!_licTimer) _licTimer = setInterval(() => { if (document.visibilityState === 'visible') licenseLockRetry(false); }, 120000);
+  }
+  async function licenseLockRetry(manual) {
+    const btn = document.getElementById('pos-license-lock-retry');
+    const msg = document.getElementById('pos-license-lock-msg');
+    if (btn) btn.disabled = true;
+    if (manual && msg) msg.textContent = 'Ověřuji licenci…';
+    const lic = await licenseRecheck(true);
+    if (btn) btn.disabled = false;
+    if (licenseUnlocked(lic)) { location.reload(); return; }
+    showLicenseLock(_licLast.status, _licLast.data, lic);
+    if (msg) msg.textContent = manual ? ('Ověřeno v ' + new Date().toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' }) + ' — pokladna je pořád zamčená.') : '';
   }
 
   // ─── Toast ───────────────────────────────────────────────────

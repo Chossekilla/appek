@@ -255,6 +255,14 @@ function perf_snapshot(string $name): void {
 // ───────────────────────── preflight / bootstrap / teardown ─────────────────────────
 function preflight(): void {
     app_db();
+    // 🆕 v3.0.655 (L9) — lokální cíl: od 3.0.652 posílá i localhost licenční heartbeat na OSTRÉHO dodavatele
+    //   (admin při načtení). Cílová instalace musí mít heartbeat vypnutý, jinak test nepouštíme.
+    if (is_local_base() && !(defined('APPEK_HEARTBEAT_DISABLED') && APPEK_HEARTBEAT_DISABLED)
+        && !in_array(strtolower(trim((string) getenv('APPEK_HEARTBEAT_DISABLED'))), ['1', 'true', 'yes', 'on'], true)) {
+        die("❌ Lokální cíl bez APPEK_HEARTBEAT_DISABLED — admin by volal ostrého dodavatele licencí. Přidej do api/config.local.php\n"
+          . "   defined('APPEK_HEARTBEAT_DISABLED') || define('APPEK_HEARTBEAT_DISABLED', true);\n"
+          . "   nebo spusť server i harness s APPEK_HEARTBEAT_DISABLED=1.\n");
+    }
     $v = (new Http())->req('GET', 'api/version.php');
     L('cil: ' . cfg('base') . ' verze ' . ($v['json']['version'] ?? '?') . ' | DB: ' . q1('SELECT DATABASE()') . ' | zakazniku ' . cfg('customers') . ', workeru ' . cfg('conc'));
     if (!is_local_base() && !cfg('no_sink')) {

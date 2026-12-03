@@ -158,12 +158,17 @@ function domLine(r) {
   let reg = '';
   try { reg = r.install_url ? new URL(r.install_url).host : ''; } catch (e) { reg = ''; }
   const host = seen || reg;
-  if (!host) return `<div class="cust-dom muted">bez instalace</div>`;
+  // 🆕 v3.0.655 — lokální / LAN instalace (heartbeat dev:1 hlásí jen platnost, bez vazby na adresu):
+  //   poslední kontakt, adresa a verze z vlastních sloupců dev_* (kontrola key_reuse je nečte)
+  const lan = r.dev_last_seen_at
+    ? `<div class="cust-dom muted" title="${esc('Lokální / LAN instalace — hlásí jen platnost licence' + (r.dev_first_seen_at ? ' · poprvé ' + fmtDate(r.dev_first_seen_at) : ''))}">LAN ${esc(r.dev_last_seen_host || '')}${r.dev_last_seen_version ? ' · v' + esc(r.dev_last_seen_version) : ''} · ${esc(fmtDate(r.dev_last_seen_at))}</div>`
+    : '';
+  if (!host) return lan || `<div class="cust-dom muted">bez instalace</div>`;
   const tip = seen ? (r.last_seen_at ? `Naposledy se ozvala ${fmtDate(r.last_seen_at)}` : 'Instalace se ozvala') : 'Zatím se neozvala (jen registrovaná URL)';
   const ver = seen && r.last_seen_version ? ` · v${esc(r.last_seen_version)}` : '';
   const diff = seen && reg && norm(seen) !== norm(reg)
     ? ` <span class="dom-warn" title="Registrováno na ${esc(reg)}">≠ ${esc(reg)}</span>` : '';
-  return `<div class="cust-dom"><a href="https://${esc(host)}" target="_blank" rel="noopener" title="${esc(tip)}">${esc(host)}</a>${ver}${seen ? '' : ' <span class="muted">(neozvala se)</span>'}${diff}</div>`;
+  return `<div class="cust-dom"><a href="https://${esc(host)}" target="_blank" rel="noopener" title="${esc(tip)}">${esc(host)}</a>${ver}${seen ? '' : ' <span class="muted">(neozvala se)</span>'}${diff}</div>` + lan;
 }
 
 function renderTable(rows) {

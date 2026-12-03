@@ -64,6 +64,18 @@ if (($ctx['role'] ?? '') !== 'admin') {
 //   nepočítá neshody → nic nezamkne.
 $devHost = license_is_dev_host();
 
+// 🆕 v3.0.655 (L9) — lokální vývoj / testy: heartbeat VYPNUTÝ (APPEK_HEARTBEAT_DISABLED v config.local.php
+//   nebo v prostředí; platí jen na lokální / LAN adrese, viz license_heartbeat_disabled) → dodavatel se
+//   nekontaktuje a stav licence se nemění. Od 3.0.652 by jinak lokální admin denně volal ostrého dodavatele.
+if (license_heartbeat_disabled()) {
+    session_write_close();
+    echo json_encode(['status' => 'disabled', 'dev' => true,
+        'message' => 'Heartbeat licence je na této lokální instalaci vypnutý (APPEK_HEARTBEAT_DISABLED) — dodavatel se nekontaktuje.',
+        'full_lock' => (bool) (license_validity()['full_lock'] ?? false),
+        'enforce_ok' => (bool) (license_enforce_check()['ok'] ?? true)], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 // 🆕 v3.0.652 — session už nepotřebujeme → uvolni její zámek HNED. Volání dodavatele trvá až 10 s
 //   (timeout) a souborová session by po tu dobu blokovala ostatní požadavky téhož admina — teď nově
 //   i na LAN bez internetu, kde se dřív heartbeat vůbec neposílal.
@@ -178,8 +190,10 @@ try {
             'license_status' => $vendorReply['license_status'] ?? 'unknown',
         ];
         @file_put_contents($pirateFlagFile, json_encode($flagData, JSON_PRETTY_PRINT));
-    } else {
+    } elseif (!$devHost) {
         // Vyčisti pirate flag pokud existoval (instalace se srovnala)
+        // 🐛 v3.0.655 (L6) — jen z VEŘEJNÉ adresy: heartbeat z lokální / LAN adresy (i podvržený Host) ho
+        //   nesmaže; na dev hostu se pirát stejně nehlásí (admin_pirate_status) ani nevynucuje.
         if (file_exists($pirateFlagFile)) {
             @unlink($pirateFlagFile);
         }
@@ -217,11 +231,8 @@ try {
     // 🆕 v3.0.301 — ulož valid_until (= expires_at od vendora) pro roční expiraci.
     //   Když vendor pole nepošle, zachovej předchozí (neztratit datum mezi heartbeaty).
     $prevState = license_state_load();
-    license_state_save([
-        'state'       => $newState,
-        'reason'      => $newReason,
-        'hard'        => $hard,
-        'lock_until'  => $vendorReply['lock_until'] ?? null,
+    // 🐛 v3.0.655 — PLATNOST licence: to jediné, co smí změnit heartbeat z lokální / LAN adresy (viz níž)
+    $validity = [
         // 🐛 v3.0.644 — vendor posílá klíč expires_at VŽDY; explicitní null = licence bez expirace (∞).
         //   Dřív `?? prev` při null vzalo STARÉ datum → po zrušení expirace (převod na doživotní)
         //   se po starém datu + grace vypnuly balíčky / zamkl pronájem. Fallback jen když klíč chybí.
@@ -235,9 +246,35 @@ try {
         'rental'      => $vendorReply['rental'] ?? ($prevState['rental'] ?? 0),
         // 🎁 v3.0.647 — balíček zdarma ke core (jede i po vypršení roční licence)
         'free_package' => array_key_exists('free_package', $vendorReply) ? $vendorReply['free_package'] : ($prevState['free_package'] ?? null),  // 🆕 pronájem flag (my.appek.cz) — po grace hard-lock
-        'key_superseded' => $superseded ? 1 : 0,
+        // 🐛 v3.0.655 (L3) — výzva k novému klíči NEZMIZÍ, když dodavatel starý klíč už nezná (unknown_key):
+        //   zákazník nový klíč pořád nevložil (dřív výzva zmizela, datum zamrzlo a zámek pronájmu mátl).
+        'key_superseded' => ($superseded || (($vendorReply['reason'] ?? '') === 'unknown_key' && !empty($prevState['key_superseded']))) ? 1 : 0,
         'last_check'  => time(),
-    ]);
+    ];
+    if ($devHost) {
+        // 🐛 v3.0.655 (L6) — LOKÁLNÍ / LAN adresa: jen platnost. Stav zámku (state / reason / hard / lock_until)
+        //   zůstává, jak ho zapsal heartbeat z veřejné adresy — dřív podvržená hlavička Host (localhost) trvale
+        //   smazala tvrdý zámek dodavatele. Na dev hostu se zámek stejně nevynucuje (license_enforce_check).
+        //   Rozbitý soubor stavu (tampered) se nepřebírá.
+        $base = empty($prevState['tampered']) ? $prevState : [];
+        unset($base['_checksum'], $base['tampered']);
+        $base += ['state' => 'active', 'reason' => null, 'hard' => 0, 'lock_until' => null];
+        // 🆕 v3.0.655 (L1) — první kontakt LAN instalace s dodavatelem: grace nejdřív od něj (license_validity)
+        $gf = (string) ($vendorReply['dev_first_seen'] ?? '');
+        $validity['grace_from'] = preg_match('/^\d{4}-\d{2}-\d{2}$/', $gf) ? $gf : ($prevState['grace_from'] ?? null);
+        // 🆕 v3.0.655 (L4) — záměrně odvolaná licence → placené balíčky vypnuté, core a POS jedou dál.
+        //   Odpověď bez pole (neznámý klíč, starší dodavatel) → předchozí hodnota.
+        $validity['revoked'] = array_key_exists('revoked', $vendorReply)
+            ? (empty($vendorReply['revoked']) ? 0 : 1) : (int) ($prevState['revoked'] ?? 0);
+        license_state_save(array_merge($base, $validity));
+    } else {
+        license_state_save(array_merge([
+            'state'       => $newState,
+            'reason'      => $newReason,
+            'hard'        => $hard,
+            'lock_until'  => $vendorReply['lock_until'] ?? null,
+        ], $validity));
+    }
     // Aktuální stav zámků PO uložení (bez per-request cache license_full_lock) → klient podle toho
     //   pozná, jestli se appka odemkla (např. po zaplacení pronájmu) a může stránku obnovit.
     $valNow = license_validity();
@@ -254,6 +291,7 @@ try {
         'reason'      => $vendorReply['reason'] ?? null,
         'message'     => $vendorReply['message'] ?? '',
         'expires_at'  => $vendorReply['expires_at'] ?? null,
+        'key_superseded' => !empty($validity['key_superseded']),   // 🆕 v3.0.655 — zámek ukáže „vložte nový klíč"
         'pirate_flag' => file_exists($pirateFlagFile),
         'full_lock'   => (bool) ($valNow['full_lock'] ?? false),
         'enforce_ok'  => (bool) ($enfNow['ok'] ?? true),

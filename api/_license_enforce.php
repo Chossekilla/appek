@@ -119,15 +119,69 @@ function license_state_save(array $state): void {
  * 🆕 v3.0.652 — heartbeat z dev hostu se POSÍLÁ, ale jen kvůli platnosti licence (dev:1, bez otisku,
  *   viz license_heartbeat.php) → vypršelý pronájem se zamkne i na LAN a staré datum se smaže.
  *   Stejnou adresu pozná i dodavatel (vendor_hb_is_dev_host ve vendor/heartbeat.php) — měnit OBĚ.
+ * 🐛 v3.0.655 — IP adresa se ověřuje PŘESNĚ (filter_var + rozsahy), název jen podle KONCOVKY:
+ *   dřív prefix „10." / „127." pustil jako LAN i 10.pekarna.cz nebo 127.0.0.1.nip.io (L5).
+ *   Nově i název bez tečky (kasa, pokladna-pc), *.home.arpa, *.internal, 100.64/10 (CGNAT / Tailscale),
+ *   169.254/16 (link-local), fc00::/7 (ULA) a fe80::/10 (L8).
  */
 function license_is_dev_host(): bool {
-    $host = strtolower($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? '');
-    $host = preg_replace('/:\d+$/', '', $host);            // strip port
-    $host = trim($host, '[]');                             // strip IPv6 brackets
-    if ($host === '' || $host === 'localhost' || $host === '127.0.0.1' || $host === '::1') return true;
-    if (preg_match('/(\.local|\.test|\.localhost|\.lan)$/', $host)) return true;   // dev TLD
-    if (preg_match('/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/', $host)) return true; // privátní IP
+    return license_host_is_local((string) ($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? ''));
+}
+
+/** 🆕 v3.0.655 — host z Host hlavičky („název", „název:port", „IP:port", „[IPv6]:port") je lokální / LAN?
+ *  Prázdný host (CLI, cron) = lokální jako dřív. Zrcadlo: vendor_hb_is_dev_host (vendor/heartbeat.php). */
+function license_host_is_local(string $host): bool {
+    $h = rtrim(strtolower(trim($host)), '.');
+    if ($h === '') return true;
+    if ($h[0] === '[') {                                        // [IPv6] / [IPv6]:port
+        $end = strpos($h, ']');
+        return $end !== false && license_ip_is_local(substr($h, 1, $end - 1));
+    }
+    if (substr_count($h, ':') > 1) {                            // IPv6 bez závorek (SERVER_NAME)
+        return filter_var($h, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false && license_ip_is_local($h);
+    }
+    $h = preg_replace('/:\d*$/', '', $h);                       // port
+    if (filter_var($h, FILTER_VALIDATE_IP) !== false) return license_ip_is_local($h);
+    if (!preg_match('/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/', $h)) return false;   // nic, co by šlo přeložit jako název
+    if (strpos($h, '.') === false) return true;                 // název bez tečky = jen v LAN (kasa, localhost)
+    foreach (['.local', '.lan', '.test', '.localhost', '.home.arpa', '.internal'] as $suf) {
+        if (substr($h, -strlen($suf)) === $suf) return true;
+    }
     return false;
+}
+
+/** 🆕 v3.0.655 — IP v lokálním / privátním rozsahu (loopback, RFC 1918, CGNAT, link-local, ULA)? Přesně po bitech. */
+function license_ip_is_local(string $ip): bool {
+    $bin = @inet_pton($ip);
+    if ($bin === false) return false;
+    if (strlen($bin) === 16 && strncmp($bin, str_repeat("\0", 10) . "\xff\xff", 12) === 0) $bin = substr($bin, 12);   // ::ffff:a.b.c.d
+    $nets = strlen($bin) === 4
+        ? [['127.0.0.0', 8], ['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10], ['169.254.0.0', 16]]
+        : [['::1', 128], ['fc00::', 7], ['fe80::', 10]];
+    foreach ($nets as [$net, $bits]) {
+        $n = inet_pton($net);
+        $full = intdiv($bits, 8);
+        if (strncmp($bin, $n, $full) !== 0) continue;
+        $rest = $bits % 8;
+        if ($rest === 0) return true;
+        $mask = (0xFF << (8 - $rest)) & 0xFF;
+        if ((ord($bin[$full]) & $mask) === (ord($n[$full]) & $mask)) return true;
+    }
+    return false;
+}
+
+/**
+ * 🆕 v3.0.655 — vypínač heartbeatu pro LOKÁLNÍ vývoj a testy (L9): od 3.0.652 se heartbeat posílá i z
+ *   localhostu → lokální admin / harness by denně volal ostrého dodavatele (s demo klíčem).
+ *   Zapíná se v api/config.local.php: define('APPEK_HEARTBEAT_DISABLED', true); nebo proměnnou prostředí
+ *   APPEK_HEARTBEAT_DISABLED=1 (php -S). Platí JEN na lokální / LAN adrese — veřejná instalace se
+ *   dodavateli hlásí vždy (vypínač nesmí obejít pronájem ani zámek).
+ */
+function license_heartbeat_disabled(): bool {
+    if (!license_is_dev_host()) return false;
+    if (defined('APPEK_HEARTBEAT_DISABLED') && APPEK_HEARTBEAT_DISABLED) return true;
+    $env = getenv('APPEK_HEARTBEAT_DISABLED');
+    return $env !== false && !in_array(strtolower(trim($env)), ['', '0', 'false', 'no', 'off'], true);
 }
 
 function license_enforce_check(): array {
@@ -182,21 +236,33 @@ function license_validity(): array {
     // 🆕 PRONÁJEM (my.appek.cz): rental=1 → po grace se zamkne CELÁ appka (ne jen balíčky).
     //    Roční/perpetual licence: rental prázdné → chování beze změny.
     $rental = !empty($state['rental']);
+    // 🆕 v3.0.655 (L4) — dodavatel licenci ODVOLAL (jen lokální / LAN instalace; veřejnou odvolání zamkne
+    //   tvrdě přes license_enforce_check) → placené balíčky vypnuté, core a POS jedou dál.
+    $revoked = !empty($state['revoked']);
     if (!$vu || !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $vu)) {
-        return ['expiry_state' => 'active', 'valid_until' => null, 'days_left' => null, 'packages_active' => true, 'rental' => $rental, 'full_lock' => false];
+        return ['expiry_state' => 'active', 'valid_until' => null, 'days_left' => null, 'packages_active' => !$revoked, 'rental' => $rental, 'full_lock' => false, 'revoked' => $revoked];
     }
     $now = time();
     $exp = strtotime($vu . ' 23:59:59');
-    $graceEnd = $exp + LICENSE_GRACE_DAYS * 86400;
+    // 🆕 v3.0.655 (L1) — grace se na LAN počítá nejdřív od PRVNÍHO kontaktu s dodavatelem (grace_from =
+    //   dev_first_seen u dodavatele): instalace 3.0.437–3.0.651 dodavatele z LAN nekontaktovaly, takže
+    //   pronájem po datu by se po aktualizaci zamkl hned bez varování. Zamkne se nejdřív
+    //   v max(datum licence, první kontakt) + 14 dní. Ukládá ho jen heartbeat z lokální / LAN adresy.
+    $graceFrom = $state['grace_from'] ?? null;
+    $anchor = $exp;
+    if ($graceFrom && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $graceFrom)) {
+        $anchor = max($exp, (int) strtotime($graceFrom . ' 23:59:59'));
+    }
+    $graceEnd = $anchor + LICENSE_GRACE_DAYS * 86400;
     if ($now <= $exp) {
         $daysLeft = (int) ceil(($exp - $now) / 86400);
-        return ['expiry_state' => $daysLeft <= LICENSE_WARN_DAYS ? 'expiring_soon' : 'active', 'valid_until' => $vu, 'days_left' => $daysLeft, 'packages_active' => true, 'rental' => $rental, 'full_lock' => false];
+        return ['expiry_state' => $daysLeft <= LICENSE_WARN_DAYS ? 'expiring_soon' : 'active', 'valid_until' => $vu, 'days_left' => $daysLeft, 'packages_active' => !$revoked, 'rental' => $rental, 'full_lock' => false, 'revoked' => $revoked];
     }
     if ($now <= $graceEnd) {
-        return ['expiry_state' => 'grace', 'valid_until' => $vu, 'days_left' => (int) ceil(($graceEnd - $now) / 86400), 'packages_active' => true, 'rental' => $rental, 'full_lock' => false];
+        return ['expiry_state' => 'grace', 'valid_until' => $vu, 'days_left' => (int) ceil(($graceEnd - $now) / 86400), 'packages_active' => !$revoked, 'rental' => $rental, 'full_lock' => false, 'revoked' => $revoked];
     }
     // Po grace: roční → vypnou se JEN balíčky (core jede). PRONÁJEM → hard-lock celé appky.
-    return ['expiry_state' => $rental ? 'rental_expired' : 'expired', 'valid_until' => $vu, 'days_left' => 0, 'packages_active' => false, 'rental' => $rental, 'full_lock' => $rental];
+    return ['expiry_state' => $rental ? 'rental_expired' : 'expired', 'valid_until' => $vu, 'days_left' => 0, 'packages_active' => false, 'rental' => $rental, 'full_lock' => $rental, 'revoked' => $revoked];
 }
 
 /** Jsou add-on balíčky aktivní? (false = po grace, balíčky se vypnou; core vždy jede)

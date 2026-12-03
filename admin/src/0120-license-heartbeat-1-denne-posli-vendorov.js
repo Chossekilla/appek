@@ -24,7 +24,8 @@ async function triggerLicenseHeartbeatIfDue(force) {
     }
     // Spusť real heartbeat
     const r = await api('license_heartbeat.php', { method: 'POST', body: '{}' });
-    if (r && r.status !== 'throttled') { try { localStorage.setItem(HB_KEY, today); } catch (e) {} }
+    // 🐛 v3.0.655 (L2) — nedostupný dodavatel (offline) ≠ ověřeno: datum se neuloží → zkusí se při příštím načtení
+    if (r && r.status !== 'throttled' && r.status !== 'unreachable') { try { localStorage.setItem(HB_KEY, today); } catch (e) {} }
     if (r && r.status === 'pirate') {
       renderPirateNagBanner(r);
     } else if (r && r.status === 'superseded') {
@@ -67,8 +68,18 @@ window._licenseLockRecheck = async function(status, opts) {
     renderLicenseLockOverlay({ reason: (r && r.reason) || 'locked', message: (r && r.message) || '' });
     return;
   }
-  renderRentalLockOverlay(opts.manual ? (r && r.status === 'throttled' ? r.message : 'Platba zatím nebyla potvrzena. Pokud jste právě zaplatili, zkuste to za chvíli znovu.') : '');
+  renderRentalLockOverlay(_licenseLockNote(r, !!opts.manual));
 };
+
+// 🐛 v3.0.655 (L2) — proč zámek trvá: „offline" (dodavatel nedostupný → platbu nešlo ověřit) ≠ „nezaplaceno".
+//   Dřív se i bez internetu ukázalo „Platba zatím nebyla potvrzena".
+function _licenseLockNote(r, manual) {
+  if (!r || r.status === 'unreachable') return 'Nepodařilo se spojit s licenčním serverem (offline?) — platbu teď nejde ověřit. Zkontrolujte připojení k internetu a zkuste to znovu.';
+  if (r.status === 'throttled') return r.message || 'Ověření proběhlo před chvílí — zkuste to za minutu.';
+  if (r.status === 'disabled') return 'Ověřování licence je na této lokální instalaci vypnuté (APPEK_HEARTBEAT_DISABLED).';
+  if (r.status === 'superseded' || r.key_superseded) return 'Používáte starý licenční klíč — dodavatel vydal nový. Vložte ho níže.';
+  return manual ? 'Platba zatím nebyla potvrzena (nezaplaceno). Pokud jste právě zaplatili, zkuste to za chvíli znovu.' : '';
+}
 
 // 🐛 v3.0.644 — zámek PRONÁJMU (402) s tlačítkem „Ověřit platbu" (dřív jen chybové hlášky do zítřka).
 function renderRentalLockOverlay(note) {
@@ -87,6 +98,16 @@ function renderRentalLockOverlay(note) {
           <a href="https://my.appek.cz" target="_blank" rel="noopener" style="padding:11px 18px;background:#0071e3;color:#fff;border-radius:10px;text-decoration:none;font-weight:700;font-size:14px">Prodloužit na my.appek.cz</a>
           <button type="button" id="appek-rental-lock-check" style="padding:11px 18px;background:#16a34a;color:#fff;border:none;border-radius:10px;font-weight:700;font-size:14px;cursor:pointer">Ověřit platbu</button>
         </div>
+        <!-- 🐛 v3.0.655 (L3) — nový klíč (po změně balíčků) jde vložit i tady: modal Balíčků je pod zámkem -->
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid #eee;text-align:left">
+          <label for="appek-rental-lock-key" style="font-size:12.5px;font-weight:700;color:#1d1d1f">Máte nový licenční klíč od dodavatele?</label>
+          <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+            <input id="appek-rental-lock-key" autocomplete="off" placeholder="APPEK-XXXX-XXXX-XXXX-XXXX-XXXX"
+                   style="flex:1;min-width:0;padding:9px 10px;border:1px solid #d1d5db;border-radius:8px;font-family:Menlo,monospace;font-size:13px;text-transform:uppercase">
+            <button type="button" id="appek-rental-lock-key-btn" style="padding:9px 14px;background:#374151;color:#fff;border:none;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer">Uložit klíč</button>
+          </div>
+          <div id="appek-rental-lock-key-msg" style="font-size:12px;color:#7F1D1D;margin-top:6px;min-height:1em"></div>
+        </div>
       </div>`;
     document.body.appendChild(o);
     o.querySelector('#appek-rental-lock-check').addEventListener('click', async (ev) => {
@@ -94,6 +115,9 @@ function renderRentalLockOverlay(note) {
       try { await window._licenseLockRecheck(402, { manual: true }); }
       finally { b.disabled = false; b.textContent = 'Ověřit platbu'; }
     });
+    const submitKey = () => _licenseLockSubmitKey('appek-rental-lock-key', 'appek-rental-lock-key-msg');
+    o.querySelector('#appek-rental-lock-key-btn').addEventListener('click', submitKey);
+    o.querySelector('#appek-rental-lock-key').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submitKey(); });
   }
   const n = o.querySelector('#appek-rental-lock-note');
   if (n) n.textContent = note || '';
@@ -113,9 +137,10 @@ function renderKeySupersededBanner(payload) {
 }
 
 // 🐛 v3.0.644 — vložení nového klíče PŘÍMO v zámku (modal openLicenseUpdate je pod overlayem).
-async function _licenseLockSubmitKey() {
-  const inp = document.getElementById('appek-lock-key');
-  const msg = document.getElementById('appek-lock-key-msg');
+// 🆕 v3.0.655 — inputId / msgId: stejné vložení i ze zámku pronájmu (appek-rental-lock-key)
+async function _licenseLockSubmitKey(inputId, msgId) {
+  const inp = document.getElementById(typeof inputId === 'string' ? inputId : 'appek-lock-key');
+  const msg = document.getElementById(typeof msgId === 'string' ? msgId : 'appek-lock-key-msg');
   const key = (inp && inp.value || '').trim().toUpperCase();
   if (!key) { if (msg) msg.textContent = 'Zadejte licenční klíč.'; return; }
   if (msg) msg.textContent = 'Ukládám a ověřuji…';
@@ -125,6 +150,15 @@ async function _licenseLockSubmitKey() {
     const r = await triggerLicenseHeartbeatIfDue(true);
     if (r && r.status === 'pirate') {
       if (msg) msg.textContent = 'Klíč je uložený, ale dodavatel ho zatím neověřil: ' + (r.message || r.reason || '');
+      return;
+    }
+    // 🆕 v3.0.655 — klíč uložený, ale zámek trvá (offline / pronájem pořád nezaplacený) → řekni proč, bez reloadu
+    if (!r || r.status === 'unreachable') {
+      if (msg) msg.textContent = 'Klíč je uložený. Licenční server teď není dostupný (offline?) — ověří se, až bude spojení.';
+      return;
+    }
+    if (r.full_lock === true) {
+      if (msg) msg.textContent = 'Klíč je uložený, ale pronájem pořád není zaplacený — prodlužte ho na my.appek.cz.';
       return;
     }
     location.reload();

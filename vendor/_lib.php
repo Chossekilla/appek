@@ -123,6 +123,13 @@ function vendor_ensure_pirate_columns(PDO $pdo): void {
         if (!in_array('rental', $cols, true)) {
             $pdo->exec("ALTER TABLE vendor_licenses ADD COLUMN rental TINYINT(1) NOT NULL DEFAULT 0");
         }
+        // 🆕 v3.0.655 — heartbeat z LOKÁLNÍ / LAN instalace (dev:1): první a poslední kontakt, adresa, verze.
+        //   Vlastní sloupce — kontrola key_reuse čte install_url / last_seen_host / otisk, tyhle NE.
+        //   dev_first_seen_at = začátek grace u klienta (pronájem po datu se po aktualizaci nezamkne hned).
+        foreach (['dev_first_seen_at' => 'DATETIME NULL', 'dev_last_seen_at' => 'DATETIME NULL',
+                  'dev_last_seen_host' => 'VARCHAR(255) NULL', 'dev_last_seen_version' => 'VARCHAR(32) NULL'] as $c => $def) {
+            if (!in_array($c, $cols, true)) $pdo->exec("ALTER TABLE vendor_licenses ADD COLUMN $c $def");
+        }
     } catch (Throwable $e) { /* ignore */ }
 }
 

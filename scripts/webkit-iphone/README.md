@@ -13,6 +13,10 @@ Spuštění (demo login je předvyplněný → skript jen klikne „Přihlásit 
     PINNED=1 …                         # mobilní připnuté menu (rail místo bottom-nav)
     node …/keep-scroll.js              # zachování pozice + test hlídače zaseknutí (0012)
 
+Lokální cíl (`BASE=http://127.0.0.1:8765` apod.): skripty samy zachytí `api/license_heartbeat.php` a odpoví mockem
+(`status: disabled`) — od v3.0.652 by jinak admin z localhostu volal ostrého dodavatele licencí (v3.0.655, L9).
+Instalace má mít i tak `APPEK_HEARTBEAT_DISABLED` v `api/config.local.php`.
+
 `freeze.js` měří: max mezeru hlavního vlákna, long tasks, posouvání, co je „pod prstem" (neviditelné vrstvy),
 pomalé/neúspěšné požadavky. Limit: neumí reálné dotykové posouvání (momentum) — na to je hlídač 0012 v adminu.
 
