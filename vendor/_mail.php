@@ -69,7 +69,8 @@ function vendor_send_mail(
     string $bodyHtml,
     ?string $bodyText = null,
     ?string $replyTo = null,
-    ?string &$errOut = null
+    ?string &$errOut = null,
+    array $attachments = []   // 🆕 [['name'=>'Faktura-2026001.pdf','mime'=>'application/pdf','data'=>'<raw bytes>'], …]
 ): bool {
     mb_internal_encoding('UTF-8');
     $cfg = vendor_mail_settings();
@@ -84,22 +85,33 @@ function vendor_send_mail(
 
     // ─── SMTP route ───
     if ($cfg['smtp_enabled'] === '1' && $cfg['smtp_host']) {
-        return vendor_smtp_send($cfg, $to, $subject, $bodyHtml, $bodyText, $replyTo, $errOut);
+        return vendor_smtp_send($cfg, $to, $subject, $bodyHtml, $bodyText, $replyTo, $errOut, $attachments);
     }
 
     // ─── PHP mail() fallback ───
-    $boundary = '=_=appek_' . bin2hex(random_bytes(8));
+    $altBoundary = '=_alt_appek_' . bin2hex(random_bytes(8));
+    $alt  = "--$altBoundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyText\r\n";
+    $alt .= "--$altBoundary\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyHtml\r\n";
+    $alt .= "--$altBoundary--\r\n";
+
     $headers = [
         'MIME-Version: 1.0',
-        'Content-Type: multipart/alternative; boundary="' . $boundary . '"',
         'From: ' . mb_encode_mimeheader($fromName, 'UTF-8') . ' <' . $fromEmail . '>',
         'X-Mailer: APPEK',
     ];
     if ($replyTo) $headers[] = 'Reply-To: ' . $replyTo;
 
-    $body  = "--$boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyText\r\n";
-    $body .= "--$boundary\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyHtml\r\n";
-    $body .= "--$boundary--\r\n";
+    $atts = vendor_mail_valid_attachments($attachments);
+    if ($atts) {
+        // multipart/mixed: [multipart/alternative] + přílohy
+        $mixBoundary = '=_mix_appek_' . bin2hex(random_bytes(8));
+        $headers[] = 'Content-Type: multipart/mixed; boundary="' . $mixBoundary . '"';
+        $body  = "--$mixBoundary\r\nContent-Type: multipart/alternative; boundary=\"$altBoundary\"\r\n\r\n$alt\r\n";
+        $body .= vendor_mail_attachment_parts($mixBoundary, $atts);
+    } else {
+        $headers[] = 'Content-Type: multipart/alternative; boundary="' . $altBoundary . '"';
+        $body = $alt;
+    }
 
     $ok = @mail($to, mb_encode_mimeheader($subject, 'UTF-8'), $body, implode("\r\n", $headers));
     if (!$ok) {
@@ -109,10 +121,41 @@ function vendor_send_mail(
     return true;
 }
 
+/** Vyfiltruje platné přílohy (s názvem i daty). */
+function vendor_mail_valid_attachments(array $attachments): array {
+    $out = [];
+    foreach ($attachments as $a) {
+        if (!is_array($a)) continue;
+        $data = (string) ($a['data'] ?? '');
+        $name = (string) ($a['name'] ?? '');
+        if ($data === '' || $name === '') continue;
+        $out[] = [
+            'name' => preg_replace('/[\r\n"]/', '', $name),
+            'mime' => (string) ($a['mime'] ?? 'application/octet-stream'),
+            'data' => $data,
+        ];
+    }
+    return $out;
+}
+
+/** Sestaví MIME části příloh pro daný multipart/mixed boundary (uzavře ho). */
+function vendor_mail_attachment_parts(string $mixBoundary, array $atts): string {
+    $out = '';
+    foreach ($atts as $a) {
+        $out .= "--$mixBoundary\r\n";
+        $out .= 'Content-Type: ' . $a['mime'] . '; name="' . $a['name'] . "\"\r\n";
+        $out .= "Content-Transfer-Encoding: base64\r\n";
+        $out .= 'Content-Disposition: attachment; filename="' . $a['name'] . "\"\r\n\r\n";
+        $out .= chunk_split(base64_encode($a['data'])) . "\r\n";
+    }
+    $out .= "--$mixBoundary--\r\n";
+    return $out;
+}
+
 /**
  * SMTP odeslání (raw socket — žádné externí deps).
  */
-function vendor_smtp_send(array $cfg, string $to, string $subject, string $bodyHtml, string $bodyText, ?string $replyTo, ?string &$errOut): bool {
+function vendor_smtp_send(array $cfg, string $to, string $subject, string $bodyHtml, string $bodyText, ?string $replyTo, ?string &$errOut, array $attachments = []): bool {
     $host = $cfg['smtp_host'];
     $port = (int) ($cfg['smtp_port'] ?: 587);
     $user = $cfg['smtp_user'];
@@ -164,17 +207,29 @@ function vendor_smtp_send(array $cfg, string $to, string $subject, string $bodyH
 
     $write('DATA'); $read();
 
-    $boundary = '=_=appek_' . bin2hex(random_bytes(8));
+    $altBoundary = '=_alt_appek_' . bin2hex(random_bytes(8));
+    $alt  = "--$altBoundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyText\r\n";
+    $alt .= "--$altBoundary\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyHtml\r\n";
+    $alt .= "--$altBoundary--\r\n";
+
     $payload  = "From: " . mb_encode_mimeheader($fromName, 'UTF-8') . " <$fromEmail>\r\n";
     $payload .= "To: <$to>\r\n";
     if ($replyTo) $payload .= "Reply-To: <$replyTo>\r\n";
     $payload .= "Subject: " . mb_encode_mimeheader($subject, 'UTF-8') . "\r\n";
     $payload .= "MIME-Version: 1.0\r\n";
-    $payload .= "Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n";
-    $payload .= "X-Mailer: APPEK\r\n\r\n";
-    $payload .= "--$boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyText\r\n";
-    $payload .= "--$boundary\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$bodyHtml\r\n";
-    $payload .= "--$boundary--\r\n";
+
+    $atts = vendor_mail_valid_attachments($attachments);
+    if ($atts) {
+        $mixBoundary = '=_mix_appek_' . bin2hex(random_bytes(8));
+        $payload .= "Content-Type: multipart/mixed; boundary=\"$mixBoundary\"\r\n";
+        $payload .= "X-Mailer: APPEK\r\n\r\n";
+        $payload .= "--$mixBoundary\r\nContent-Type: multipart/alternative; boundary=\"$altBoundary\"\r\n\r\n$alt\r\n";
+        $payload .= vendor_mail_attachment_parts($mixBoundary, $atts);
+    } else {
+        $payload .= "Content-Type: multipart/alternative; boundary=\"$altBoundary\"\r\n";
+        $payload .= "X-Mailer: APPEK\r\n\r\n";
+        $payload .= $alt;
+    }
     $payload .= "\r\n.\r\n";
     fputs($sock, $payload);
     $resp = $read();

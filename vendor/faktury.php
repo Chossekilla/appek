@@ -16,6 +16,7 @@
 require_once __DIR__ . '/_lib.php';
 require_once __DIR__ . '/_layout.php';
 require_once __DIR__ . '/_mail.php';
+require_once __DIR__ . '/_invoice_pdf.php';   // 🧾 regulérní PDF faktury (tFPDF + QR)
 
 $user = vendor_require_login();
 $pdo  = vendor_db();
@@ -173,20 +174,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'send') {
     if ($inv && filter_var($inv['klient_email'], FILTER_VALIDATE_EMAIL)) {
         $biz = faktury_biz($pdo);
         $dodav = ($inv['dodavatel_nazev'] ?? '') !== '' ? $inv['dodavatel_nazev'] : ($biz['business_name'] ?? 'APPEK');
+        // 🆕 Regulérní PDF faktury jako příloha (místo pouhého odkazu).
+        $attachments = [];
+        try {
+            $pdfBytes = faktury_pdf_build($inv, $biz);
+            if ($pdfBytes !== '') {
+                $attachments[] = [
+                    'name' => 'Faktura-' . preg_replace('/[^A-Za-z0-9._-]/', '', (string) $inv['cislo']) . '.pdf',
+                    'mime' => 'application/pdf',
+                    'data' => $pdfBytes,
+                ];
+            }
+        } catch (Throwable $e) { /* když PDF selže, pošleme aspoň odkaz níže */ }
         $link = (isset($_SERVER['HTTPS']) ? 'https' : 'http') . '://' . $_SERVER['HTTP_HOST'] . dirname($_SERVER['REQUEST_URI']) . '/faktury.php?view=' . $id;
+        $hasPdf = !empty($attachments);
+        $intro = $hasPdf
+            ? 'zasíláme fakturu č. <strong>' . htmlspecialchars($inv['cislo']) . '</strong> na částku <strong>'
+                . number_format((float) $inv['celkem'], 2, ',', ' ') . ' ' . htmlspecialchars($inv['mena']) . '</strong>, splatnost '
+                . date('d.m.Y', strtotime($inv['datum_splatnosti'])) . '. <strong>PDF najdete v příloze.</strong>'
+            : 'zasíláme fakturu č. <strong>' . htmlspecialchars($inv['cislo']) . '</strong> na částku <strong>'
+                . number_format((float) $inv['celkem'], 2, ',', ' ') . ' ' . htmlspecialchars($inv['mena']) . '</strong>, splatnost '
+                . date('d.m.Y', strtotime($inv['datum_splatnosti'])) . '.';
         $html = '<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto">'
             . '<h2 style="color:#BA7517">Faktura ' . htmlspecialchars($inv['cislo']) . '</h2>'
-            . '<p>Dobrý den,<br>zasíláme fakturu č. <strong>' . htmlspecialchars($inv['cislo']) . '</strong> na částku <strong>'
-            . number_format((float) $inv['celkem'], 2, ',', ' ') . ' ' . htmlspecialchars($inv['mena']) . '</strong>, splatnost '
-            . date('d.m.Y', strtotime($inv['datum_splatnosti'])) . '.</p>'
-            . '<p><a href="' . htmlspecialchars($link) . '" style="display:inline-block;padding:12px 24px;background:#BA7517;color:#fff;text-decoration:none;border-radius:10px;font-weight:600">→ Otevřít fakturu</a></p>'
+            . '<p>Dobrý den,<br>' . $intro . '</p>'
+            . (!$hasPdf ? '<p><a href="' . htmlspecialchars($link) . '" style="display:inline-block;padding:12px 24px;background:#BA7517;color:#fff;text-decoration:none;border-radius:10px;font-weight:600">→ Otevřít fakturu</a></p>' : '')
             . '<p style="color:#888;font-size:13px">Účet: ' . htmlspecialchars($biz['business_bank_account'] ?? '') . '</p>'
             . '<hr style="border:none;border-top:1px solid #eee;margin:20px 0"><p style="color:#aaa;font-size:12px">' . htmlspecialchars($dodav) . ' · IČO ' . htmlspecialchars($biz['business_ico'] ?? '') . ' · Neplátce DPH</p></div>';
         $err = null;
-        $ok = vendor_send_mail($inv['klient_email'], 'Faktura ' . $inv['cislo'] . ' — ' . $dodav, $html, null, null, $err);
+        $ok = vendor_send_mail($inv['klient_email'], 'Faktura ' . $inv['cislo'] . ' — ' . $dodav, $html, null, null, $err, $attachments);
         header('Location: faktury.php?view=' . $id . ($ok ? '&ok=sent' : '&err=mail')); exit;
     }
     header('Location: faktury.php?view=' . $id . '&err=noemail'); exit;
+}
+
+// ─────────────────────────── PDF: regulérní doklad (A4) ───────────────────────────
+// Nahrazuje browserový „Tisk" (window.print → zmetek s URL/datem). ?pdf=N inline,
+// &dl=1 jako stažení. Stejné PDF se přikládá i k e-mailu.
+if (isset($_GET['pdf'])) {
+    $id = (int) $_GET['pdf'];
+    $f = $pdo->prepare("SELECT * FROM vendor_invoices WHERE id=:id"); $f->execute(['id'=>$id]);
+    $inv = $f->fetch(PDO::FETCH_ASSOC);
+    if (!$inv) { http_response_code(404); exit('Faktura nenalezena'); }
+    $biz = faktury_biz($pdo);
+    try {
+        $pdfBytes = faktury_pdf_build($inv, $biz);
+    } catch (Throwable $e) {
+        http_response_code(500);
+        exit('Chyba generování PDF: ' . htmlspecialchars($e->getMessage()));
+    }
+    $fname = 'Faktura-' . preg_replace('/[^A-Za-z0-9._-]/', '', (string) $inv['cislo']) . '.pdf';
+    $disp = isset($_GET['dl']) ? 'attachment' : 'inline';
+    header('Content-Type: application/pdf');
+    header('Content-Disposition: ' . $disp . '; filename="' . $fname . '"');
+    header('Content-Length: ' . strlen($pdfBytes));
+    header('Cache-Control: private, max-age=0, must-revalidate');
+    echo $pdfBytes;
+    exit;
 }
 
 // ─────────────────────────── VIEW: tisknutelný doklad ───────────────────────────
@@ -251,12 +295,12 @@ if (isset($_GET['view'])) {
     <div class="toolbar">
       <a href="faktury.php">← Seznam</a>
       <a href="faktury.php?edit=<?= (int)$inv['id'] ?>">✏️ Upravit</a>
-      <button type="button" class="prim" onclick="window.print()">🖨️ Tisk / uložit PDF</button>
+      <a class="prim" href="faktury.php?pdf=<?= (int)$inv['id'] ?>" target="_blank" rel="noopener">📄 Otevřít PDF</a>
+      <a href="faktury.php?pdf=<?= (int)$inv['id'] ?>&dl=1">⬇️ Stáhnout PDF</a>
       <?php if ($inv['stav'] !== 'storno'): ?>
         <?php if ($inv['stav'] !== 'zaplaceno'): ?><form method="post" action="faktury.php?action=mark_paid" style="display:inline"><?php vendor_csrf_field(); ?><input type="hidden" name="id" value="<?= (int)$inv['id'] ?>"><button type="submit">✅ Zaplaceno</button></form><?php endif; ?>
-        <?php if ($inv['klient_email']): ?><form method="post" action="faktury.php?action=send" style="display:inline"><?php vendor_csrf_field(); ?><input type="hidden" name="id" value="<?= (int)$inv['id'] ?>"><button type="submit">✉️ Odeslat</button></form><?php endif; ?>
+        <?php if ($inv['klient_email']): ?><form method="post" action="faktury.php?action=send" style="display:inline"><?php vendor_csrf_field(); ?><input type="hidden" name="id" value="<?= (int)$inv['id'] ?>"><button type="submit">✉️ Odeslat (PDF v příloze)</button></form><?php endif; ?>
       <?php endif; ?>
-      <button class="prim" onclick="window.print()">🖨️ Tisk / PDF</button>
     </div>
     <div class="doc">
       <div class="head">
