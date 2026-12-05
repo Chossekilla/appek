@@ -37,6 +37,7 @@ try {
     require_once __DIR__ . '/../api/config.php';
     require_once __DIR__ . '/../api/_admin_auth.php';
     require_once __DIR__ . '/../api/_packages_lib.php';
+    if (is_file(__DIR__ . '/../api/_license_recheck.php')) require_once __DIR__ . '/../api/_license_recheck.php';
 } catch (Throwable $e) {
     pos_show_error('Chyba načtení knihoven', $e->getMessage() . "\nv souboru: " . $e->getFile() . ":" . $e->getLine());
 }
@@ -49,6 +50,13 @@ foreach (['session_secure_start', 'csrf_token', 'package_enabled'] as $fn) {
           . "Zkontroluj že /api/ obsahuje: config.php, _admin_auth.php, _packages_lib.php, _csrf.php");
     }
 }
+
+// 🆕 v3.0.657 (H4) — pokladnu vypnula LICENCE (pronájem po grace / vypršelá / odvolaná licence vypne balíček
+//   Restaurace) → ověř licenci u dodavatele (throttle per instalace) a buď pusť dál (po zaplacení stačí jeden
+//   reload, i pro pokladní s PINem a bez session), nebo ukaž zámkovou stránku jako overlay v pos.js
+//   (dřív 403 „POS Kasa není v tvém balíčku" ještě před načtením pos.js). Před session_secure_start:
+//   volání dodavatele (až 10 s) tak nedrží zámek session ostatním požadavkům téhož prohlížeče.
+if (function_exists('license_pos_gate')) license_pos_gate(['admin' => '../admin/']);
 
 // 🆕 v2.9.270 — Auth: zobrazit PIN keypad pokud žádné session
 session_secure_start();

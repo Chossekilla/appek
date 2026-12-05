@@ -122,6 +122,7 @@ EXCLUDES=(
   "node_modules" "uploads"
   "api/config.local.php" "api/.installed" "api/zalohy"
   "api/.license-state.json" "api/.pirate-flag" "api/.heartbeat-last" "api/.check-install-key" "api/.mail-sink" "api/.mail-sink.log"  # 🔒 v3.0.436 runtime stav — NIKDY do customer bundlu
+  "api/.license-attempt.json"  # 🔒 v3.0.657 throttle ověření licence (runtime)
   "vendor" "sales"   # NEZAHRNOUJ — vendor jen lokálně, sales je na appek.cz, ne na customer
   "scripts"
   "*.zip" "*.log" "*.bak" "*.bak-*" "download.php" "docs"

@@ -37,6 +37,7 @@ try {
     require_once __DIR__ . '/../api/config.php';
     require_once __DIR__ . '/../api/_admin_auth.php';
     require_once __DIR__ . '/../api/_packages_lib.php';
+    if (is_file(__DIR__ . '/../api/_license_recheck.php')) require_once __DIR__ . '/../api/_license_recheck.php';
 } catch (Throwable $e) {
     pos_show_error('Chyba načtení knihoven', $e->getMessage() . "\nv souboru: " . $e->getFile() . ":" . $e->getLine());
 }
@@ -49,6 +50,12 @@ foreach (['session_secure_start', 'csrf_token', 'package_enabled'] as $fn) {
           . "Zkontroluj že /api/ obsahuje: config.php, _admin_auth.php, _packages_lib.php, _csrf.php");
     }
 }
+
+// 🆕 v3.0.657 (H4) — pokladnu vypnula LICENCE → ověř ji u dodavatele (throttle per instalace) a buď pusť dál
+//   (po zaplacení stačí jeden reload), nebo ukaž zámkovou stránku jako overlay v pos.js. Záměrně PŘED
+//   přesměrováním na přihlášení (zámek vidí i zařízení bez session) a před session_secure_start (volání
+//   dodavatele až 10 s nedrží zámek session). Stejně admin/pos.php.
+if (function_exists('license_pos_gate')) license_pos_gate(['admin' => '/admin/']);
 
 // 🔒 Auth — pokud není přihlášen, redirect na admin login
 session_secure_start();

@@ -100,6 +100,18 @@ function license_state_save(array $state): void {
     $state['_checksum'] = $checksum;
     @file_put_contents(license_state_path(), json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
     @chmod(license_state_path(), 0600);
+    license_cache_epoch(true);   // 🆕 v3.0.657 — per-request cache (balíčky / plný zámek) počítat znovu
+}
+
+/**
+ * 🆕 v3.0.657 — „epocha" per-request cache stavu licence. license_state_save() ji zvýší → license_packages_active()
+ *   a license_full_lock() po ověření u dodavatele v TÉMŽE požadavku počítají znovu (brána pokladny ověří licenci
+ *   a hned pozná, že se po zaplacení odemkla). Bez uložení stavu se nic nepřepočítává.
+ */
+function license_cache_epoch(bool $bump = false): int {
+    static $e = 0;
+    if ($bump) $e++;
+    return $e;
 }
 
 /**
@@ -216,7 +228,8 @@ function license_enforce_check(): array {
 // ════════════════════════════════════════════════════════════
 // 🆕 v3.0.301 — ROČNÍ EXPIRACE LICENCE (expirace ≠ pirátství)
 //   valid_until (= vendorReply.expires_at) ukládá heartbeat do .license-state.json.
-//   Po vypršení + grace se vypnou JEN add-on balíčky (core/POS jede dál) — NE full lock.
+//   Po vypršení + grace se vypnou JEN placené balíčky (core a balíček zdarma jedou dál; POS Kasa je součást
+//   balíčku Restaurace → jede jen jako balíček zdarma) — NE full lock.
 //   Bez valid_until → vždy 'active' (zpětně kompatibilní, žádná expirace).
 // ════════════════════════════════════════════════════════════
 const LICENSE_GRACE_DAYS = 14;  // po vypršení appka + balíčky ještě jedou (s varováním)
@@ -237,7 +250,8 @@ function license_validity(): array {
     //    Roční/perpetual licence: rental prázdné → chování beze změny.
     $rental = !empty($state['rental']);
     // 🆕 v3.0.655 (L4) — dodavatel licenci ODVOLAL (jen lokální / LAN instalace; veřejnou odvolání zamkne
-    //   tvrdě přes license_enforce_check) → placené balíčky vypnuté, core a POS jedou dál.
+    //   tvrdě přes license_enforce_check) → placené balíčky vypnuté (včetně POS Kasy, pokud není balíčkem
+    //   zdarma); core a balíček zdarma jedou dál.
     $revoked = !empty($state['revoked']);
     if (!$vu || !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $vu)) {
         return ['expiry_state' => 'active', 'valid_until' => null, 'days_left' => null, 'packages_active' => !$revoked, 'rental' => $rental, 'full_lock' => false, 'revoked' => $revoked];
@@ -248,7 +262,9 @@ function license_validity(): array {
     //   dev_first_seen u dodavatele): instalace 3.0.437–3.0.651 dodavatele z LAN nekontaktovaly, takže
     //   pronájem po datu by se po aktualizaci zamkl hned bez varování. Zamkne se nejdřív
     //   v max(datum licence, první kontakt) + 14 dní. Ukládá ho jen heartbeat z lokální / LAN adresy.
-    $graceFrom = $state['grace_from'] ?? null;
+    // 🐛 v3.0.657 (N1) — a POUŽIJE se jen na lokální / LAN adrese: veřejná instalace by jinak po heartbeatu
+    //   s podvrženou hlavičkou Host: localhost (zapíše grace_from) odemkla zamčený pronájem až na 14 dní.
+    $graceFrom = license_is_dev_host() ? ($state['grace_from'] ?? null) : null;
     $anchor = $exp;
     if ($graceFrom && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $graceFrom)) {
         $anchor = max($exp, (int) strtotime($graceFrom . ' 23:59:59'));
@@ -266,17 +282,38 @@ function license_validity(): array {
 }
 
 /** Jsou add-on balíčky aktivní? (false = po grace, balíčky se vypnou; core vždy jede)
- *  Per-request cache — package_enabled() se volá vícekrát, valid_until se v rámci requestu nemění. */
+ *  Per-request cache — package_enabled() se volá vícekrát; přepočítá se jen po uložení stavu (license_cache_epoch). */
 function license_packages_active(): bool {
-    static $c = null;
-    if ($c === null) $c = license_validity()['packages_active'];
+    static $c = null, $at = -1;
+    $ep = license_cache_epoch();
+    if ($c === null || $at !== $ep) { $c = (bool) license_validity()['packages_active']; $at = $ep; }
     return $c;
 }
 
 /** 🆕 Hard-lock CELÉ appky? (true = PRONÁJEM po grace vypršel → zamknout vše, ne jen balíčky).
- *  Roční/perpetual: vždy false. Per-request cache. */
+ *  Roční/perpetual: vždy false. Per-request cache (jako license_packages_active). */
 function license_full_lock(): bool {
-    static $c = null;
-    if ($c === null) $c = (bool) (license_validity()['full_lock'] ?? false);
+    static $c = null, $at = -1;
+    $ep = license_cache_epoch();
+    if ($c === null || $at !== $ep) { $c = (bool) (license_validity()['full_lock'] ?? false); $at = $ep; }
     return $c;
+}
+
+/**
+ * 🆕 v3.0.657 (H4) — je POS Kasa (balíček Restaurace) nedostupná KVŮLI LICENCI? Vrátí druh zámku, jinak null:
+ *   'rental'  — pronájem po grace (zamčená celá appka, license_full_lock)
+ *   'revoked' — dodavatel licenci odvolal (lokální / LAN instalace; placené balíčky vypnuté)
+ *   'expired' — roční licence po grace (placené balíčky vypnuté)
+ * null = licence pokladně nebrání: Restaurace není v klíči (= „není v balíčku", ne zámek), nebo je
+ * Restaurace balíčkem zdarma ke core (u roční licence jede i po vypršení / odvolání, viz package_enabled).
+ * Tvrdý zámek (423, license_enforce_check) sem nepatří — ten pokladnu zamyká přes require_admin.
+ */
+function license_pos_lock(): ?string {
+    if (!function_exists('license_has_package')) require_once __DIR__ . '/_license.php';
+    if (!license_has_package('restaurace')) return null;
+    if (license_full_lock()) return 'rental';
+    if (license_packages_active()) return null;
+    $st = license_state_load();
+    if (empty($st['rental']) && strtolower((string) ($st['free_package'] ?? '')) === 'restaurace') return null;
+    return !empty(license_validity()['revoked']) ? 'revoked' : 'expired';
 }

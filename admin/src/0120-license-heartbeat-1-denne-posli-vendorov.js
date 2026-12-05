@@ -59,7 +59,9 @@ window._licenseLockRecheck = async function(status, opts) {
   try { sessionStorage.setItem(TKEY, String(Date.now())); } catch (e) {}
   let r = null;
   try { r = await triggerLicenseHeartbeatIfDue(true); } finally { window._licenseRecheckBusy = false; }
-  if (r && r.full_lock === false && r.enforce_ok !== false && r.status !== 'pirate' && r.status !== 'throttled') {
+  // 🆕 v3.0.657 — server throttluje ověření per instalace i pro admina; i odpověď „throttled" (před chvílí ověřila
+  //   pokladna / jiné zařízení) nese AKTUÁLNÍ stav zámků → když je odemčeno, obnov stránku i tak
+  if (r && r.full_lock === false && r.enforce_ok !== false && r.status !== 'pirate') {
     location.reload();   // odemčeno → načti appku znovu (overlaye pryč, data čerstvá)
     return;
   }

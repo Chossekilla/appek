@@ -153,7 +153,10 @@ async function api(path, opts = {}) {
     //   Vynuť ověření licence u dodavatele (throttle uvnitř) → po zaplacení / vyřešení se appka
     //   odemkne hned, ne až další den. Neblokuje (chyba se vyhodí normálně dál).
     //   Jen s markerem license_lock (402 vrací i gating balíčků — to není zámek licence).
+    // 🐛 v3.0.657 — 'expired' / 'revoked' (admin_pos.php: licence vypnula jen POS Kasu = placený balíček) NEjsou
+    //   zámek celé appky → žádné ověření ani overlay pronájmu (jinak reload ve smyčce); vypršení hlásí banner balíčků.
     if ((res.status === 402 || res.status === 423) && data && data.license_lock && typeof window._licenseLockRecheck === 'function'
+        && data.license_lock !== 'expired' && data.license_lock !== 'revoked'
         && !String(path).startsWith('license_heartbeat.php')) {
       try { window._licenseLockRecheck(res.status); } catch (e) {}
     }

@@ -24,8 +24,20 @@ require_admin();
 header('Content-Type: application/json; charset=UTF-8');
 
 if (!package_enabled('restaurace')) {
-    http_response_code(402);
-    json_response(['error' => 'Vyžaduje balíček 🍕 Restaurace']);
+    // 🐛 v3.0.657 — dřív http_response_code(402) přebil json_response výchozím 200 a chyběl license_lock →
+    //   pokladna nepoznala, že ji vypnula LICENCE (vypršelá / odvolaná → placené balíčky vypnuté), a neukázala
+    //   zámek s „Zkusit znovu“. Teď 402 + license_lock → pos.js ověří licenci u dodavatele a ukáže zámek.
+    //   (Pronájem po grace = 402 a blokace = 423 vrací už require_admin.) Admin tyto dva druhy za zámek celé
+    //   appky nebere (api helper ve 0210) — balíčky po vypršení hlásí jeho banner.
+    $posLock = function_exists('license_pos_lock') ? license_pos_lock() : null;
+    if ($posLock !== null) {
+        json_response(['error' => $posLock === 'revoked'
+            ? 'Licence APPEK byla odvolána — placené balíčky jsou vypnuté, včetně POS Kasy.'
+            : ($posLock === 'rental' ? 'Pronájem APPEK vypršel — obnov přístup na https://my.appek.cz'
+                : 'Licence APPEK vypršela — placené balíčky jsou vypnuté, včetně POS Kasy.'),
+            'license_lock' => $posLock], 402);
+    }
+    json_response(['error' => 'Vyžaduje balíček 🍕 Restaurace'], 402);
 }
 
 $pdo = db();

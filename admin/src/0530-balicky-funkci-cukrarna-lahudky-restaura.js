@@ -110,11 +110,16 @@ window.loadBalicky = async function() {
     } else if (_val.expiry_state === 'grace') {
       expiryBanner = `<div style="background:#FEE2E2;border-left:3px solid #991B1B;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#991B1B">🔴 <strong>Licence vypršela ${esc(_val.valid_until || '')}.</strong> Balíčky ještě jedou ${_dStr(_dl)} (grace období), pak se vypnou. Obnov u dodavatele.</div>`;
     } else if (_val.expiry_state === 'expired') {
-      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ <strong>Licence vypršela ${esc(_val.valid_until || '')} — placené balíčky jsou vypnuté.</strong> Core (objednávky, fakturace, POS) jede dál. Obnov licenci u dodavatele.</div>`;
+      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ <strong>Licence vypršela ${esc(_val.valid_until || '')} — placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma.</strong> Core a balíček zdarma běží dál. Obnov licenci u dodavatele.</div>`;
     }
     // 🆕 v3.0.655 (L4) — odvolaná licence (lokální / LAN instalace; veřejnou odvolání zamkne celou)
+    // 🐛 v3.0.657 (N3) — POS Kasa je placený balíček (Restaurace) → po odvolání / vypršení jede jen jako balíček
+    //   zdarma; u pronájmu balíček zdarma neplatí (package_enabled) → bez něj
     if (_val.revoked) {
-      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ <strong>Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté.</strong> Core (objednávky, fakturace, POS) jede dál. Kontaktujte dodavatele.</div>` + expiryBanner;
+      const _revTxt = _val.rental
+        ? '<strong>Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté, včetně POS Kasy.</strong> Core běží dál.'
+        : '<strong>Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma.</strong> Core a balíček zdarma běží dál.';
+      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ ${_revTxt} Kontaktujte dodavatele.</div>` + expiryBanner;
     }
 
     host.innerHTML = `

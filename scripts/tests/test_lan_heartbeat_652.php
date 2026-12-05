@@ -1,6 +1,6 @@
 <?php
 /**
- * CLI test v3.0.652 + v3.0.655 (LOKÁLNĚ, nikdy na produkci):  php scripts/tests/test_lan_heartbeat_652.php
+ * CLI test v3.0.652 + v3.0.655 + v3.0.657 (LOKÁLNĚ, nikdy na produkci):  php scripts/tests/test_lan_heartbeat_652.php
  *
  * Heartbeat z lokální / LAN instalace — jen PLATNOST licence (dev:1, bez otisku). Ověřuje:
  *   A) klient (license_is_dev_host) a dodavatel (vendor_hb_url_host + vendor_hb_is_dev_host) poznají stejné
@@ -19,12 +19,21 @@
  *      příznak (L6); výzva k novému klíči i po 30 dnech a nezmizí při unknown_key (L3); neznámý klíč nic
  *      nemění; veřejná adresa dál s otiskem; vypínač APPEK_HEARTBEAT_DISABLED (L9)
  *   E) pomalý / nedostupný dodavatel neblokuje ostatní požadavky admina (zámek session se uvolní)
+ *   F) v3.0.657: brána obou pokladen (admin/pos.php, pos/index.php — H4): licence vypnula pokladnu → server ověří
+ *      u dodavatele a ukáže zámkovou stránku (402, druhy jako overlay v pos.js); po zaplacení odemkne JEDEN reload
+ *      (bez session i s PIN pokladní); throttle ověření per instalace pro všechny role (ručně 20 s, automaticky
+ *      110 s; pokus se zapíše i při nedostupném dodavateli; souběh = busy; nový klíč throttle obejde — N2);
+ *      grace_from jen na lokální / LAN adrese (N1); admin_pos 402 + license_lock (expired / revoked / rental,
+ *      výjimka Restaurace zdarma); texty zámkové stránky = pos.js (druhy ověřené i přes node), české uvozovky
  *
  * Vše proti SCRATCH DB s unikátními názvy (L10): appek_t652v_<pid> (dodavatel) a appek_t652c_<pid> (klient) —
  * struktura z lokálních DB, bez dat; lokální appek / appek_vendor se jen čtou (struktura). Plus dočasné kopie
- * vendor/ a api/. Klient NIKDY nevolá ostrého dodavatele: adresa jde přes APPEK_VENDOR_HEARTBEAT_URL
+ * vendor/, api/ a obou pokladen. Klient NIKDY nevolá ostrého dodavatele: adresa jde přes APPEK_VENDOR_HEARTBEAT_URL
  * (auto_prepend_file) a před prvním heartbeatem se ověří, že míří na 127.0.0.1 a do scratch DB.
- * Přihlášení = podvržená session. Scratch DB se na konci smažou (KEEP_T652=1 je nechá pro ladění).
+ * 🔒 Lokální api/config.local.php test NEČTE ani netiskne — jen ho require-uje podproces, který rovnou zapíše
+ * config dočasné kopie klienta (v3.0.657). Servery php -S běží se zend.exception_ignore_args (log bez argumentů).
+ * Přihlášení = podvržená session. Scratch DB se na konci smažou (KEEP_T652=1 je nechá pro ladění) a servery
+ * php -S se ukončí i s workery (L10 — dřív zůstávaly viset s ppid 1).
  */
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 $repo = realpath(__DIR__ . '/../..');
@@ -49,6 +58,9 @@ if (!defined('LICENSE_GRACE_DAYS')) define('LICENSE_GRACE_DAYS', 14);
 if (!defined('LICENSE_WARN_DAYS'))  define('LICENSE_WARN_DAYS', 30);
 $hbSrc  = git_file('HEAD', 'vendor/heartbeat.php');
 $enfSrc = git_file('HEAD', 'api/_license_enforce.php');
+$recSrc = git_file('HEAD', 'api/_license_recheck.php');   // v3.0.657 — throttle per instalace + brána pokladny
+$GAP_M  = preg_match('/LICENSE_RECHECK_GAP_MANUAL\s*=\s*(\d+)/', $recSrc, $m) ? (int) $m[1] : 0;
+$GAP_A  = preg_match('/LICENSE_RECHECK_GAP_AUTO\s*=\s*(\d+)/', $recSrc, $m) ? (int) $m[1] : 0;
 $today  = date('Y-m-d');
 
 // ═════ úklid: servery, dočasné soubory, scratch DB — i při pádu uprostřed ═════
@@ -60,7 +72,14 @@ $TMP  = rtrim(sys_get_temp_dir(), '/') . '/appek-t652-' . $PID;
 $SERVERS = []; $DBSRV = [];   // spuštěné php -S; [PDO serveru, scratch DB]
 register_shutdown_function(function () use ($TMP) {
     global $SERVERS, $DBSRV;
-    foreach ($SERVERS as $p) { @proc_terminate($p); @proc_close($p); }
+    foreach ($SERVERS as $p) {
+        // 🐛 v3.0.657 (L10) — php -S s PHP_CLI_SERVER_WORKERS forkne workery; SIGTERM jen hlavnímu procesu je nechal
+        //   běžet dál (ppid 1, obsazený port) → nejdřív děti, pak hlavní proces
+        $pid = (int) (@proc_get_status($p)['pid'] ?? 0);
+        if ($pid > 0) exec('pkill -TERM -P ' . $pid . ' 2>/dev/null');
+        @proc_terminate($p);
+        @proc_close($p);
+    }
     exec('rm -rf ' . escapeshellarg($TMP));
     if (getenv('KEEP_T652')) { echo 'KEEP_T652: scratch DB ponechány: ' . implode(', ', array_column($DBSRV, 1)) . "\n"; return; }
     foreach ($DBSRV as [$s, $db]) { try { $s->exec("DROP DATABASE IF EXISTS `$db`"); } catch (Throwable $e) {} }
@@ -199,6 +218,12 @@ $B3 = mklic($pdo, ['status' => 'revoked', 'expires_at' => '2027-01-01']);
 $r = vendor_hb_dev_reply($pdo, $B3['license_key'], $hbMeta);
 ok($r['status'] === 'ok' && $r['license_status'] === 'revoked' && $r['revoked'] === 1 && $r['reason'] === 'revoked' && $r['expires_at'] === '2027-01-01',
    'L4: odvolaná (status revoked) → revoked 1 + důvod + datum (klient vypne placené balíčky, nezamyká)');
+ok(str_contains((string) $r['message'], 'core a balíček zdarma běží dál; placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma'),
+   'N3 (v3.0.657): zpráva o odvolání roční licence — POS Kasa vypnutá, pokud není balíčkem zdarma: ' . $r['message']);
+$B3r = mklic($pdo, ['status' => 'revoked', 'rental' => 1, 'expires_at' => '2027-01-01']);
+$r = vendor_hb_dev_reply($pdo, $B3r['license_key'], $hbMeta);
+ok($r['revoked'] === 1 && str_contains((string) $r['message'], 'core běží dál; placené balíčky jsou vypnuté, včetně POS Kasy.')
+   && !str_contains((string) $r['message'], 'balíček zdarma'), 'N3: zpráva o odvolání pronájmu — bez výjimky pro balíček zdarma: ' . $r['message']);
 $B3b = mklic($pdo, ['lock_state' => 'locked', 'mismatch_count' => 3]);
 $r = vendor_hb_dev_reply($pdo, $B3b['license_key'], $hbMeta);
 ok($r['status'] === 'ok' && $r['revoked'] === 0 && $r['reason'] === null, 'L4: lock_state locked (3 neshody otisku) NENÍ odvolání → revoked 0');
@@ -241,7 +266,9 @@ function free_port(): int {
 function serve(string $docroot, array $ini = [], array $env = []): int {
     global $SERVERS, $TMP;
     $port = free_port();
-    $cmd = [PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=1', '-d', "error_log=$TMP/php-errors.log", '-d', 'opcache.enable=0'];
+    // zend.exception_ignore_args — stack trace v logu bez hodnot argumentů (při chybě se log tiskne)
+    $cmd = [PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=1', '-d', "error_log=$TMP/php-errors.log", '-d', 'opcache.enable=0',
+            '-d', 'zend.exception_ignore_args=1'];
     foreach ($ini as $k => $v) { $cmd[] = '-d'; $cmd[] = "$k=$v"; }
     array_push($cmd, '-S', "127.0.0.1:$port", '-t', $docroot);
     $e = getenv();
@@ -338,32 +365,51 @@ ok(($r['json']['status'] ?? '') === 'ok' && !array_key_exists('dev', $r['json'])
 
 // ═════ D) klient naživo ═════
 section('D) klient api/license_heartbeat.php naživo (HEAD + git tagy, scratch klientská DB)');
-$cfg = (string) @file_get_contents("$repo/api/config.local.php");
-$cc = function (string $name) use ($cfg) {
-    return preg_match("/define\(\s*'$name'\s*,\s*(?:'([^']*)'|(\d+))\s*\)/", $cfg, $m) ? ((($m[2] ?? '') !== '') ? $m[2] : $m[1]) : null;
-};
-$cdb = ['host' => $cc('DB_HOST') ?? '127.0.0.1', 'port' => (int) ($cc('DB_PORT') ?? 3306), 'name' => (string) $cc('DB_NAME'),
-        'user' => $cc('DB_USER') ?? 'root', 'pass' => $cc('DB_PASS') ?? ''];
-if ($cdb['name'] === '' || in_array($cdb['name'], [$SCR, $SCRC], true)) { echo "STOP: api/config.local.php bez DB_NAME\n"; exit(2); }
+// 🔒 v3.0.657 — lokální api/config.local.php test NEČTE ani netiskne: jen ho require-uje podproces, který rovnou zapíše
+//   config dočasné kopie klienta (všechny konstanty kromě APP_LICENSE_KEY a DB_NAME, které přepíše, a vypínače
+//   heartbeatu APPEK_HEARTBEAT_DISABLED — L9, test heartbeat potřebuje zapnutý; dodavatel je tu scratch na 127.0.0.1)
+//   a přístup k lokální DB pro klon struktury (soubor 0600, test ho hned smaže a drží jen v paměti).
+$CL = "$TMP/client";
+@mkdir("$CL/api", 0700, true);
+$Kc = license_generate_with_packages(['restaurace', 'cukrarna']);
+$CFG_CLIENT = "$CL/api/config.local.php";
+file_put_contents("$TMP/gen_cfg.php", <<<'GEN'
+<?php
+[, $src, $dst, $dbOut, $key, $db] = $argv;
+$before = get_defined_constants(true)['user'] ?? [];
+require $src;
+$out = "<?php\n// dočasná kopie klienta (test_lan_heartbeat_652) — vygenerováno, smaže se na konci testu\n";
+foreach (array_diff_key(get_defined_constants(true)['user'] ?? [], $before) as $n => $v) {
+    if (in_array($n, ['APP_LICENSE_KEY', 'DB_NAME', 'APPEK_HEARTBEAT_DISABLED'], true)) continue;
+    $out .= 'define(' . var_export($n, true) . ', ' . var_export($v, true) . ");\n";
+}
+$out .= 'define(\'APP_LICENSE_KEY\', ' . var_export($key, true) . ");\ndefine('DB_NAME', " . var_export($db, true) . ");\n";
+file_put_contents($dst, $out);
+chmod($dst, 0600);
+file_put_contents($dbOut, json_encode(['host' => defined('DB_HOST') ? (string) DB_HOST : '127.0.0.1', 'port' => defined('DB_PORT') ? (int) DB_PORT : 3306,
+    'name' => defined('DB_NAME') ? (string) DB_NAME : '', 'user' => defined('DB_USER') ? (string) DB_USER : 'root', 'pass' => defined('DB_PASS') ? (string) DB_PASS : '']));
+chmod($dbOut, 0600);
+GEN);
+exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=0', "$TMP/gen_cfg.php",
+     "$repo/api/config.local.php", $CFG_CLIENT, "$TMP/clientdb.json", $Kc, $SCRC])) . ' >/dev/null 2>&1', $o, $rcGen);
+$cdb = json_decode((string) @file_get_contents("$TMP/clientdb.json"), true);
+@unlink("$TMP/clientdb.json");
+if ($rcGen !== 0 || !is_array($cdb) || ($cdb['name'] ?? '') === '' || in_array($cdb['name'], [$SCR, $SCRC], true) || !is_file($CFG_CLIENT)) {
+    echo "STOP: lokální api/config.local.php nejde načíst (chybí, nebo bez DB_NAME)\n"; exit(2);
+}
 $srvC = new PDO("mysql:host={$cdb['host']};port={$cdb['port']};charset=utf8mb4", $cdb['user'], $cdb['pass'], $opt);
 $nT = clone_schema($srvC, $cdb['name'], $SCRC);
-ok($nT > 10, "L10: scratch klientská DB $SCRC — $nT tabulek (struktura z {$cdb['name']}, bez dat)");
+unset($cdb['pass']);
+ok($nT > 10, "L10: scratch klientská DB $SCRC — $nT tabulek (struktura z lokální klientské DB, bez dat)");
 $ins = $srvC->prepare("INSERT INTO `$SCRC`.admin_users (id, email, jmeno, heslo_hash, role, aktivni, pos_only) VALUES (:id, :em, :jm, '', :role, 1, :po)");
 $ins->execute(['id' => 1, 'em' => 't652-admin@example.invalid', 'jm' => 'T652', 'role' => 'admin', 'po' => 0]);
 $ins->execute(['id' => 2, 'em' => 't652-kasa@example.invalid', 'jm' => 'Kasa', 'role' => 'prodavac', 'po' => 1]);
 
-$CL = "$TMP/client";
-@mkdir("$CL/api", 0700, true);
-exec('rsync -a --exclude zalohy --exclude .license-state.json --exclude .pirate-flag --exclude .heartbeat-last --exclude .installed '
-     . '--exclude .mail-sink --exclude config.local.php ' . escapeshellarg("$repo/api/") . ' ' . escapeshellarg("$CL/api/"), $o, $rc);
+exec('rsync -a --exclude zalohy --exclude .license-state.json --exclude .license-attempt.json --exclude .pirate-flag --exclude .heartbeat-last '
+     . '--exclude .installed --exclude .mail-sink --exclude config.local.php ' . escapeshellarg("$repo/api/") . ' ' . escapeshellarg("$CL/api/"), $o, $rc);
 ok($rc === 0, 'kopie api/');
-$Kc = license_generate_with_packages(['restaurace', 'cukrarna']);
-$cfg2 = preg_replace("/define\(\s*'APP_LICENSE_KEY'\s*,\s*'[^']*'\s*\)/", "define('APP_LICENSE_KEY', '$Kc')", $cfg, 1, $n1);
-$cfg2 = preg_replace("/define\(\s*'DB_NAME'\s*,\s*'[^']*'\s*\)/", "define('DB_NAME', '$SCRC')", $cfg2, 1, $n2);
-// L9: lokální config má heartbeat vypnutý — test ho potřebuje zapnutý (dodavatel je tu scratch na 127.0.0.1)
-$cfg2 = preg_replace('/^.*APPEK_HEARTBEAT_DISABLED.*$\n?/m', '', $cfg2);
-if ($n1 !== 1 || $n2 !== 1) { ok(false, "api/config.local.php: APP_LICENSE_KEY ($n1) / DB_NAME ($n2) nenalezen"); echo "\n❌ CHYBY — $oks prošlo, $fails selhalo\n"; exit(1); }
-file_put_contents("$CL/api/config.local.php", $cfg2);
+// v3.0.657 (H4) — obě pokladny kvůli bráně licence (načítají jen ../api/*)
+foreach (['admin/pos.php', 'pos/index.php'] as $f) { @mkdir(dirname("$CL/$f"), 0700, true); copy("$repo/$f", "$CL/$f"); }
 @mkdir("$TMP/sess", 0700);
 $SID = bin2hex(random_bytes(16));
 file_put_contents("$TMP/sess/sess_$SID", 'admin_id|i:1;admin_jmeno|s:4:"T652";admin_role|s:5:"admin";');
@@ -384,6 +430,7 @@ ok(($probe['json']['off'] ?? null) === false, 'klient pro test: vypínač heartb
 if (!$safe) { echo "STOP: klient by mohl volat ostrého dodavatele nebo sahat na lokální DB\n"; exit(2); }
 
 $STATE = "$CL/api/.license-state.json";
+$ATT   = "$CL/api/.license-attempt.json";   // v3.0.657 — záznam posledního pokusu o ověření (throttle per instalace)
 function client_use(string $tag): void {
     global $CL;
     foreach (['license_heartbeat.php', '_license_enforce.php'] as $f) {
@@ -392,9 +439,13 @@ function client_use(string $tag): void {
         file_put_contents("$CL/api/$f", $src);
     }
 }
-function hb(string $host, ?string $sid = null, ?int $port = null): array {
+/** ověření licence (POST license_heartbeat.php). v3.0.657: throttle per instalace → záznam posledního pokusu se před
+ *  voláním smaže (každé volání = skutečné ověření); $keep = nechat ho (test throttlu), $auto = tělo {"auto":1} (časovač). */
+function hb(string $host, ?string $sid = null, ?int $port = null, bool $keep = false, bool $auto = false): array {
     global $CP, $SID;
-    return http_json('http://127.0.0.1:' . ($port ?? $CP) . '/api/license_heartbeat.php', [], ["Host: $host", 'Cookie: APPEKSID=' . ($sid ?? $SID)]);
+    if (!$keep) att_clear();
+    return http_json('http://127.0.0.1:' . ($port ?? $CP) . '/api/license_heartbeat.php', $auto ? ['auto' => 1] : [],
+                     ["Host: $host", 'Cookie: APPEKSID=' . ($sid ?? $SID)]);
 }
 function st_write(array $s, ?int $lastCheck = null): void {
     global $STATE;
@@ -404,8 +455,14 @@ function st_write(array $s, ?int $lastCheck = null): void {
     file_put_contents($STATE, json_encode($s, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
 }
 function st_read(): array { global $STATE; $d = json_decode((string) @file_get_contents($STATE), true); return is_array($d) ? $d : []; }
-/** posune čas posledního ověření (throttle ne-admin ověření = 60 s) */
-function st_age(int $secs): void { $s = st_read(); unset($s['_checksum']); st_write($s, time() - $secs); }
+/** 🆕 v3.0.657 (N2) — záznam posledního pokusu o ověření (throttle per instalace, api/_license_recheck.php): pokus před
+ *  $age s, otisk klíče jako license_attempt_key_fp() ($key = jiný klíč → throttle se neuplatní) */
+function att_set(int $age, string $status = 'ok', ?string $key = null): void {
+    global $ATT, $Kc;
+    file_put_contents($ATT, json_encode(['at' => time() - $age, 'status' => $status, 'key' => substr(hash('sha256', $key ?? $Kc), 0, 16)]));
+}
+function att_read(): array { global $ATT; $d = json_decode((string) @file_get_contents($ATT), true); return is_array($d) ? $d : []; }
+function att_clear(): void { global $ATT; @unlink($ATT); }
 function st_signed(array $d): bool {
     $c = (string) ($d['_checksum'] ?? ''); unset($d['_checksum']);
     return $c !== '' && hash_equals(hash_hmac('sha256', json_encode($d, JSON_UNESCAPED_UNICODE), LICENSE_SALT), $c);
@@ -417,7 +474,9 @@ function validity(string $tag, array $state): array {
         $f = fn_src(git_file($tag, 'api/_license_enforce.php'), 'license_validity(): array');
         if ($f === '') throw new RuntimeException("$tag: license_validity nenalezena");
         $fns[$tag] = 'lv_' . preg_replace('/\W/', '_', $tag);
-        eval(str_replace(['function license_validity(): array', 'license_state_load()'], ['function ' . $fns[$tag] . '(): array', '$GLOBALS[\'__state\']'], $f));
+        // v3.0.657 (N1): HEAD čte license_is_dev_host() → $GLOBALS['__dev'] (výchozí true = LAN adresa jako hb() níž)
+        eval(str_replace(['function license_validity(): array', 'license_state_load()', 'license_is_dev_host()'],
+                         ['function ' . $fns[$tag] . '(): array', '$GLOBALS[\'__state\']', '($GLOBALS[\'__dev\'] ?? true)'], $f));
     }
     $GLOBALS['__state'] = $state;
     return ($fns[$tag])();
@@ -484,17 +543,22 @@ $pdo->exec("UPDATE vendor_licenses SET expires_at = '$expired', status = 'expire
 $r = hb('192.168.1.95');
 ok(($r['json']['full_lock'] ?? null) === true, 'zase po grace → zamčeno');
 // L2: pokladna (PIN účet) dostane 402 s license_lock → v pokladně spustí ověření; po zaplacení ji odemkne sama
-$pos = fn() => http_json("http://127.0.0.1:$CP/api/admin_pos.php?action=open_ucty", null, ['Host: 192.168.1.95', "Cookie: APPEKSID=$SIDPOS"]);
+$pos = fn(string $host = '192.168.1.95', ?string $sid = null) => http_json("http://127.0.0.1:$CP/api/admin_pos.php?action=open_ucty", null,
+                                                                          ["Host: $host", 'Cookie: APPEKSID=' . ($sid ?? $SIDPOS)]);
 $p = $pos();
 ok($p['code'] === 402 && ($p['json']['license_lock'] ?? '') === 'rental', 'L2: zamčená LAN kasa → POS požadavek 402 + license_lock (spouštěč ověření v pokladně): ' . $p['raw']);
 $paid = date('Y-m-d', strtotime('+30 days'));
 $pdo->exec("UPDATE vendor_licenses SET expires_at = '$paid', status = 'active' WHERE id = {$LC['id']}");
-st_age(30);
-$r = hb('192.168.1.95', $SIDPOS);
-ok(($r['json']['status'] ?? '') === 'throttled' && ($r['json']['full_lock'] ?? null) === true, 'L2: POS účet do 60 s od posledního ověření → throttled, stav pořád zamčený: ' . $r['raw']);
-st_age(120);
-$r = hb('192.168.1.95', $SIDPOS);
-ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['full_lock'] ?? null) === false && (st_read()['valid_until'] ?? '') === $paid,
+// v3.0.657 (N2) — throttle per instalace pro všechny role (ručně 20 s) od posledního pokusu kohokoli (tady admina výš)
+ok($GAP_M > 0 && $GAP_A > $GAP_M, "api/_license_recheck.php: throttle ručně $GAP_M s, automaticky $GAP_A s");
+att_set(5);
+$r = hb('192.168.1.95', $SIDPOS, null, true);
+ok(($r['json']['status'] ?? '') === 'throttled' && ($r['json']['full_lock'] ?? null) === true && ($r['json']['pos_lock'] ?? '') === 'rental',
+   'L2/N2: POS účet do 20 s od posledního ověření → throttled bez volání dodavatele, stav pořád zamčený: ' . $r['raw']);
+att_set($GAP_M + 5);
+$r = hb('192.168.1.95', $SIDPOS, null, true);
+ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['full_lock'] ?? null) === false && array_key_exists('pos_lock', $r['json'])
+   && $r['json']['pos_lock'] === null && (st_read()['valid_until'] ?? '') === $paid,
    'L2: POS účet v zámku smí ověřit licenci → po zaplacení se LAN kasa odemkne sama: ' . $r['raw']);
 $p = $pos();
 ok(!array_key_exists('license_lock', $p['json']), "L2: zopakovaný POS požadavek už licence nezamyká (HTTP {$p['code']})");
@@ -508,8 +572,9 @@ $s = st_read();
 $v = validity('HEAD', $s);
 ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['enforce_ok'] ?? null) === true && ($r['json']['full_lock'] ?? null) === false,
    'odvolaná licence LAN nezamkne: ' . $r['raw']);
-ok((int) ($s['revoked'] ?? 0) === 1 && $v['revoked'] === true && $v['packages_active'] === false && $v['full_lock'] === false,
-   'L4: odvolání → placené balíčky vypnuté, core a POS jedou (žádný zámek)');
+ok((int) ($s['revoked'] ?? 0) === 1 && $v['revoked'] === true && $v['packages_active'] === false && $v['full_lock'] === false
+   && ($r['json']['pos_lock'] ?? '') === 'revoked',
+   'L4/N3: odvolání → placené balíčky vypnuté včetně POS Kasy (pos_lock revoked — Restaurace není balíčkem zdarma), core jede, appka se nezamyká');
 ok(($s['state'] ?? '') === 'locked' && (int) ($s['hard'] ?? 0) === 1 && ($s['reason'] ?? '') === 'key_reuse' && file_exists("$CL/api/.pirate-flag") && st_signed($s),
    'L6: dev host zapsal jen platnost — tvrdý zámek, důvod i pirátský příznak (z veřejné kontroly) zůstaly');
 ok(array_key_exists('valid_until', $s) && $s['valid_until'] === null && (int) ($s['rental'] ?? 1) === 0, '… a platnost se převzala (navždy, bez pronájmu)');
@@ -569,7 +634,8 @@ ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['dev'] ?? null) === fals
    && $row['last_seen_host'] === 'pekarna-test.example', 'veřejná adresa → běžný heartbeat s otiskem (vazba jako dřív): ' . $r['raw']);
 
 // ── D8 vypínač APPEK_HEARTBEAT_DISABLED (L9): lokální vývoj / testy nevolají dodavatele
-file_put_contents("$CL/api/config.local.php", $cfg2 . "\ndefined('APPEK_HEARTBEAT_DISABLED') || define('APPEK_HEARTBEAT_DISABLED', true);\n");
+copy($CFG_CLIENT, "$TMP/client-config.orig");
+file_put_contents($CFG_CLIENT, "defined('APPEK_HEARTBEAT_DISABLED') || define('APPEK_HEARTBEAT_DISABLED', true);\n", FILE_APPEND);
 $pdo->exec("UPDATE vendor_licenses SET dev_last_seen_host = 't652-znacka' WHERE id = {$LC['id']}");
 $s0 = st_read();
 $r1 = hb('192.168.1.95');
@@ -581,7 +647,7 @@ sleep(1);
 $r = hb('pekarna-test.example');
 ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['dev'] ?? null) === false && lic($pdo, $LC['id'])['last_seen_at'] !== $ls0,
    'L9: veřejná adresa vypínač ignoruje (produkce se dodavateli hlásí vždy)');
-file_put_contents("$CL/api/config.local.php", $cfg2);
+copy("$TMP/client-config.orig", $CFG_CLIENT);
 $CPoff = serve($CL, $CINI, ['APPEK_HEARTBEAT_DISABLED' => '1']);
 $r = hb('192.168.1.95', null, $CPoff);
 ok(($r['json']['status'] ?? '') === 'disabled' && lic($pdo, $LC['id'])['dev_last_seen_host'] === 't652-znacka',
@@ -604,6 +670,7 @@ $mkh = function (string $path) use ($CP2, $SID) {
         CURLOPT_HTTPHEADER => ['Host: 192.168.1.95', "Cookie: APPEKSID=$SID", 'Content-Type: application/json']]);
     return $h;
 };
+att_clear();   // v3.0.657 — throttle per instalace: tenhle heartbeat musí opravdu k dodavateli
 $h1 = $mkh('license_heartbeat.php');
 curl_setopt_array($h1, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{}']);
 $h2 = $mkh('admin_pirate_status.php');
@@ -624,6 +691,302 @@ $hbJson = json_decode((string) curl_multi_getcontent($h1), true) ?: [];
 ok($h2done !== null && ($h2done - $t1) < 1.5,
    sprintf('souběžný požadavek téhož admina během 3s volání dodavatele: %.2f s (session se uvolnila)', $h2done === null ? -1 : $h2done - $t1));
 ok(($hbJson['status'] ?? '') === 'ok', 'heartbeat přes pomalého dodavatele doběhl');
+
+// ═════ F) v3.0.657: brána pokladny (H4), throttle per instalace (N2), N1, admin_pos 402 + license_lock, texty ═════
+section('F) v3.0.657: brána obou pokladen (H4), throttle per instalace (N2), N1, admin_pos 402, texty');
+/** GET stránky bez přesměrování → kód, tělo, Location, titulek, druh zámku (data-kind), stavový řádek, plánované obnovení */
+function page(string $path, string $host, ?string $sid = null): array {
+    global $CP;
+    $loc = '';
+    $hdr = ["Host: $host"];
+    if ($sid !== null) $hdr[] = "Cookie: APPEKSID=$sid";
+    $ch = curl_init("http://127.0.0.1:$CP/$path");
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 25, CURLOPT_FOLLOWLOCATION => false, CURLOPT_HTTPHEADER => $hdr,
+        CURLOPT_HEADERFUNCTION => function ($c, $h) use (&$loc) { if (stripos($h, 'Location:') === 0) $loc = trim(substr($h, 9)); return strlen($h); }]);
+    $body = (string) curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    $g = fn(string $re) => preg_match($re, $body, $m) ? html_entity_decode($m[1], ENT_QUOTES, 'UTF-8') : null;
+    return ['code' => $code, 'body' => $body, 'loc' => $loc, 'title' => (string) $g('/<title>([^<]*)<\/title>/'),
+            'kind' => (string) $g('/data-kind="([a-z]+)"/'), 'line' => (string) $g('/id="pos-license-lock-msg" data-at="\d+">([^<]*)</'),
+            'retry' => ($ri = $g('/var retryIn = (\d+);/')) === null ? null : (int) $ri];
+}
+$pd = fn(array $p) => "HTTP {$p['code']}, druh „{$p['kind']}“, titulek „{$p['title']}“, řádek „{$p['line']}“"
+    . ($p['loc'] !== '' ? ", Location {$p['loc']}" : '') . ($p['code'] >= 500 ? ' | ' . substr(trim(strip_tags($p['body'])), 0, 400) : '');
+$vset = function (array $set) use ($pdo, $LC): void {
+    $sql = [];
+    foreach ($set as $k => $v) $sql[] = "`$k` = " . ($v === null ? 'NULL' : $pdo->quote((string) $v));
+    $pdo->exec('UPDATE vendor_licenses SET ' . implode(', ', $sql) . " WHERE id = {$LC['id']}");
+};
+/** značka u dodavatele: volání z LAN přepíše dev_last_seen_host, z veřejné adresy last_seen_at → $vcalled() */
+$vmark = fn() => $pdo->exec("UPDATE vendor_licenses SET dev_last_seen_host = 't656-znacka', last_seen_at = '2000-01-01 00:00:00' WHERE id = {$LC['id']}");
+$vcalled = function () use ($pdo, $LC): bool {
+    $r = lic($pdo, $LC['id']);
+    return ($r['dev_last_seen_host'] ?? '') !== 't656-znacka' || (string) ($r['last_seen_at'] ?? '') !== '2000-01-01 00:00:00';
+};
+client_use('HEAD');
+file_put_contents("$TMP/vendor_url.txt", $vhUrl);
+@unlink("$CL/api/.pirate-flag");
+ok($GAP_M === 20 && $GAP_A === 110, "N2: throttle ověření per instalace — ručně $GAP_M s, automaticky $GAP_A s (časovač zamčené pokladny 120 s)");
+$grace30 = date('Y-m-d', strtotime('-30 days'));
+$S0 = ['state' => 'active', 'reason' => null, 'hard' => 0, 'lock_until' => null, 'valid_until' => null, 'rental' => 0,
+       'free_package' => null, 'grace_from' => $grace30, 'revoked' => 0, 'key_superseded' => 0];
+$S_RENT = ['valid_until' => $expired, 'rental' => 1] + $S0;   // pronájem 20 dní po datu, první kontakt z LAN před 30 dny → zamčeno
+$S_YEAR = ['valid_until' => $expired] + $S0;                  // roční licence 20 dní po datu → placené balíčky vypnuté
+$V_RENT = ['license_key' => $Kc, 'status' => 'expired', 'rental' => 1, 'expires_at' => $expired, 'free_package' => null];
+$pdo->exec("UPDATE vendor_licenses SET dev_first_seen_at = DATE_SUB(NOW(), INTERVAL 30 DAY) WHERE id = {$LC['id']}");
+
+// ── F1 H4: zamčená pokladna ukáže zámkovou stránku; po zaplacení stačí JEDEN reload (obě pokladny, bez session i s PINem)
+$posCases = [
+    ['admin/pos.php', null,    'bez session',      fn(array $p) => $p['code'] === 200 && $p['title'] === 'APPEK POS — Přihlášení', 'PIN přihlášení'],
+    ['admin/pos.php', $SIDPOS, 'pokladní s PINem', fn(array $p) => $p['code'] === 200 && $p['title'] === 'APPEK POS — Kasa',       'pokladna'],
+    ['pos/',          null,    'bez session',      fn(array $p) => $p['code'] === 302 && str_starts_with($p['loc'], '/admin/'),    'přesměrování na přihlášení'],
+    ['pos/',          $SIDPOS, 'pokladní s PINem', fn(array $p) => $p['code'] === 200 && $p['title'] === 'APPEK POS — Kasa',       'pokladna'],
+];
+foreach ($posCases as [$path, $sid, $who, $unlocked, $what]) {
+    $vset($V_RENT);
+    st_write($S_RENT);
+    att_clear();
+    $vmark();
+    $p = page($path, '192.168.1.95', $sid);
+    ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $vcalled() && (att_read()['status'] ?? '') === 'ok'
+       && str_contains($p['body'], 'id="pos-license-lock-retry"') && str_contains($p['body'], 'href="https://my.appek.cz"')
+       && (bool) preg_match('/^Ověřeno v \d{2}:\d{2} — pokladna je pořád zamčená\.$/u', $p['line']),
+       "H4 /$path ($who): nezaplacený pronájem → server ověří u dodavatele a ukáže zámkovou stránku 402 (dřív 403 „není v balíčku“): " . $pd($p));
+    $vset(['status' => 'active', 'expires_at' => $paid]);   // zaplaceno (my.appek.cz / jiné zařízení)
+    att_set($GAP_M + 5);
+    $p = page($path, '192.168.1.95', $sid);
+    ok($unlocked($p) && $p['kind'] === '' && (st_read()['valid_until'] ?? '') === $paid,
+       "H4 /$path ($who): po zaplacení stačí JEDEN reload → $what: " . $pd($p));
+}
+
+// ── F2 N2 na bráně: reload do 20 s od posledního pokusu → bez dodavatele, odpočet + jedno obnovení po něm; lic_auto = 110 s
+$vset($V_RENT);
+st_write($S_RENT);
+att_set(5);
+$vmark();
+$p = page('pos/', '192.168.1.95');
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && !$vcalled() && in_array($p['retry'], [$GAP_M - 6, $GAP_M - 5], true)
+   && (bool) preg_match('/^Ověřeno v \d{2}:\d{2}\. Další ověření za \d+ s\.$/u', $p['line']),
+   "N2 brána: ruční reload 5 s po ověření → zámek bez volání dodavatele, odpočet a jedno obnovení po něm (retryIn {$p['retry']}): " . $pd($p));
+att_set($GAP_M + 5);
+$vmark();
+$p = page('pos/?lic_auto=1', '192.168.1.95');
+ok($p['code'] === 402 && !$vcalled() && $p['retry'] === 0,
+   'N2 brána: automatické obnovení (lic_auto) 25 s po ověření → throttle 110 s, bez dodavatele a bez dalšího plánu: ' . $pd($p));
+att_set($GAP_A + 5);
+$vmark();
+$p = page('pos/?lic_auto=1', '192.168.1.95');
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $vcalled(), 'N2 brána: automatické obnovení 115 s po ověření → ověří u dodavatele: ' . $pd($p));
+
+// ── F3 N2: nedostupný dodavatel → zámek „offline“, pokus se zapíše (unreachable) a do 20 s se znovu nezkouší
+file_put_contents("$TMP/vendor_url.txt", 'http://127.0.0.1:' . free_port() . '/heartbeat.php');   // tam nikdo neposlouchá
+st_write($S_RENT);
+att_clear();
+$p = page('admin/pos.php', '192.168.1.95');
+$a = att_read();
+ok($p['code'] === 402 && $p['kind'] === 'offline' && ($a['status'] ?? '') === 'unreachable' && str_contains($p['body'], 'licenční server teď není dostupný')
+   && (bool) preg_match('/^Zkoušeno v \d{2}:\d{2} — server nedostupný\.$/u', $p['line']),
+   'H4/N2: nedostupný dodavatel → zámek „offline“ + „Zkoušeno v HH:MM — server nedostupný“, pokus zapsán (unreachable): ' . $pd($p));
+$p = page('admin/pos.php', '192.168.1.95');
+$r = hb('192.168.1.95', $SIDPOS, null, true);
+ok($p['kind'] === 'offline' && (att_read()['at'] ?? 0) === ($a['at'] ?? -1)
+   && (bool) preg_match('/^Zkoušeno v \d{2}:\d{2} — server nedostupný\. Další ověření za \d+ s\.$/u', $p['line'])
+   && ($r['json']['status'] ?? '') === 'throttled' && ($r['json']['last_status'] ?? '') === 'unreachable' && ($r['json']['pos_lock'] ?? '') === 'rental'
+   && ($r['json']['checked_at'] ?? 0) === ($a['at'] ?? -1),
+   'N2: do 20 s po nedostupnosti ani reload, ani pokladna (pos.js) dodavatele znovu nezkouší → „offline“ s odpočtem: ' . $pd($p) . ' | ' . $r['raw']);
+file_put_contents("$TMP/vendor_url.txt", $vhUrl);
+
+// ── F4 starý klíč po reissue → „Starý licenční klíč“ (Nastavení → Balíčky → Aktualizovat klíč) + odkaz do administrace
+$vset(['license_key' => license_generate_with_packages(['restaurace', 'cukrarna'])] + $V_RENT);
+history($pdo, $LC['id'], $Kc, 1);
+st_write($S_RENT);
+att_clear();
+$p = page('pos/', '192.168.1.95');
+$p2 = page('admin/pos.php', '192.168.1.95');   // throttle → druh ze stavu (key_superseded)
+ok($p['code'] === 402 && $p['kind'] === 'key' && str_contains($p['body'], 'Nastavení → Balíčky → Aktualizovat klíč')
+   && str_contains($p['body'], 'požádejte administrátora') && str_contains($p['body'], 'href="/admin/#nastaveni"')
+   && $p2['kind'] === 'key' && str_contains($p2['body'], 'href="../admin/#nastaveni"'),
+   'H4: starý klíč → zámek „Starý licenční klíč“ s cestou Nastavení → Balíčky → Aktualizovat klíč a odkazem do administrace: ' . $pd($p));
+$vset(['license_key' => $Kc]);
+$pdo->prepare('DELETE FROM vendor_license_key_history WHERE license_key = :k')->execute(['k' => $Kc]);
+
+// ── F5 roční licence po grace / odvolání: admin_pos 402 + license_lock, zámek pokladny; Restaurace zdarma jede dál
+$vset(['status' => 'expired', 'rental' => 0, 'expires_at' => $expired, 'free_package' => null]);
+st_write($S_YEAR);
+$p = $pos();
+ok($p['code'] === 402 && ($p['json']['license_lock'] ?? '') === 'expired' && str_contains((string) ($p['json']['error'] ?? ''), 'včetně POS Kasy'),
+   'admin_pos: vypršelá roční licence → 402 + license_lock expired (dřív HTTP 200 bez license_lock): ' . $p['raw']);
+att_clear();
+$pg = page('pos/', '192.168.1.95', $SIDPOS);
+ok($pg['code'] === 402 && $pg['kind'] === 'expired' && str_contains($pg['body'], 'Core a balíček zdarma běží dál'),
+   'H4: vypršelá roční licence → zámek „Licence vypršela“ (placené balíčky vč. POS Kasy vypnuté): ' . $pd($pg));
+$r = hb('192.168.1.95', $SIDPOS);
+ok($r['code'] === 200 && ($r['json']['status'] ?? '') === 'ok' && ($r['json']['pos_lock'] ?? '') === 'expired' && ($r['json']['full_lock'] ?? null) === false,
+   'pokladní účet smí ověřit licenci, i když licence vypnula jen pokladnu (dřív 403 admin only): ' . $r['raw']);
+$vset(['free_package' => 'restaurace']);
+st_write(['free_package' => 'restaurace'] + $S_YEAR);
+$p = $pos();
+att_clear();
+$vmark();
+$pg = page('pos/', '192.168.1.95', $SIDPOS);
+ok($p['code'] !== 402 && !array_key_exists('license_lock', $p['json']) && $pg['code'] === 200 && $pg['kind'] === '' && !$vcalled() && att_read() === [],
+   "Restaurace = balíček zdarma → po vypršení roční licence pokladna jede (admin_pos HTTP {$p['code']}, /pos/ {$pg['code']}), brána dodavatele nevolá");
+st_write(['free_package' => 'restaurace', 'rental' => 1] + $S_YEAR);
+$p = $pos();
+ok($p['code'] === 402 && ($p['json']['license_lock'] ?? '') === 'rental', 'pronájem po grace → 402 rental i s Restaurací zdarma (pronájem výjimku nemá): ' . $p['raw']);
+$vset(['status' => 'revoked', 'expires_at' => null, 'free_package' => null]);
+st_write(['revoked' => 1] + $S0);
+$p = $pos();
+att_clear();
+$pg = page('admin/pos.php', '192.168.1.95');
+ok($p['code'] === 402 && ($p['json']['license_lock'] ?? '') === 'revoked' && $pg['code'] === 402 && $pg['kind'] === 'revoked'
+   && str_contains($pg['body'], 'Dodavatel licenci odvolal'),
+   'odvolaná licence (LAN) → admin_pos 402 + license_lock revoked a zámek „Licence byla odvolána“: ' . $p['raw'] . ' | ' . $pd($pg));
+$vset(['status' => 'active']);
+st_write($S0);
+$r = hb('192.168.1.95', $SIDPOS);
+ok($r['code'] === 403 && ($r['json']['error'] ?? '') === 'admin only', 'mimo zámek smí ověření licence spustit jen admin (403 admin only): ' . $r['raw']);
+
+// ── F6 N1: grace_from (první kontakt z LAN) platí jen na lokální / LAN adrese — podvržený Host: localhost veřejnou instalaci neodemkne
+$vset($V_RENT);
+$pdo->exec("UPDATE vendor_licenses SET dev_first_seen_at = NULL WHERE id = {$LC['id']}");
+st_write(['grace_from' => null] + $S_RENT);
+$p = $pos('pekarna-test.example');
+ok($p['code'] === 402 && ($p['json']['license_lock'] ?? '') === 'rental', 'N1 výchozí stav: veřejná instalace, pronájem 20 dní po datu → 402 rental: ' . $p['raw']);
+$r = hb('localhost', $SID);
+$s = st_read();
+ok(($s['grace_from'] ?? null) === $today && ($r['json']['dev'] ?? null) === true,
+   'N1: heartbeat s podvrženou hlavičkou Host: localhost zapsal grace_from = dnes: ' . $r['raw']);
+$GLOBALS['__dev'] = false;
+$vPub = validity('HEAD', $s);
+$GLOBALS['__dev'] = true;
+$vLan = validity('HEAD', $s);
+ok($vPub['full_lock'] === true && $vLan['full_lock'] === false && $vLan['expiry_state'] === 'grace',
+   'N1 (license_validity): grace_from se použije jen na lokální / LAN adrese');
+$p = $pos('pekarna-test.example');
+att_set(2);
+$vmark();
+$pg = page('pos/', 'pekarna-test.example');
+ok($p['code'] === 402 && ($p['json']['license_lock'] ?? '') === 'rental' && $pg['code'] === 402 && $pg['kind'] === 'unpaid' && !$vcalled(),
+   'N1: veřejná adresa po podvrženém heartbeatu zamčená dál — admin_pos 402 rental, /pos/ zámek (dřív odemčeno až na 14 dní): ' . $p['raw'] . ' | ' . $pd($pg));
+$p = $pos('192.168.1.95');
+$pg = page('pos/', '192.168.1.95');
+ok($p['code'] !== 402 && !array_key_exists('license_lock', $p['json']) && $pg['code'] === 302,
+   "N1: na LAN adrese grace od prvního kontaktu platí dál (admin_pos HTTP {$p['code']}, /pos/ HTTP {$pg['code']})");
+
+// ── F7 N2 na license_heartbeat.php: throttle per instalace i pro admina (20 s), automaticky 110 s, jiný klíč, souběh = busy
+$vset(['status' => 'active', 'rental' => 0, 'expires_at' => null]);
+st_write($S0);
+$vmark();
+$r1 = hb('192.168.1.95');
+$c1 = $vcalled();
+$perm = (int) @fileperms($ATT) & 0777;
+$vmark();
+$r2 = hb('192.168.1.95', null, null, true);
+ok(($r1['json']['status'] ?? '') === 'ok' && $c1 && $perm === 0600 && ($r2['json']['status'] ?? '') === 'throttled' && !$vcalled()
+   && in_array((int) ($r2['json']['retry_in'] ?? 0), [$GAP_M - 1, $GAP_M], true) && array_key_exists('full_lock', $r2['json'])
+   && array_key_exists('pos_lock', $r2['json']) && ($r2['json']['checked_at'] ?? 0) === (att_read()['at'] ?? -1),
+   sprintf('N2: admin podruhé hned → throttled bez dodavatele, s aktuálním stavem zámků a časem ověření (záznam pokusu %o): %s', $perm, $r2['raw']));
+att_set($GAP_M + 5);
+$vmark();
+$r = hb('192.168.1.95', null, null, true);
+ok(($r['json']['status'] ?? '') === 'ok' && $vcalled(), 'N2: ruční ověření 25 s po posledním → znovu u dodavatele: ' . $r['raw']);
+att_set($GAP_M + 5);
+$vmark();
+$r = hb('192.168.1.95', null, null, true, true);
+ok(($r['json']['status'] ?? '') === 'throttled' && !$vcalled() && (int) ($r['json']['retry_in'] ?? 0) >= $GAP_A - $GAP_M - 6,
+   'N2: automatické ověření ({"auto":1}) 25 s po posledním → throttle 110 s: ' . $r['raw']);
+att_set($GAP_A + 5);
+$vmark();
+$r = hb('192.168.1.95', null, null, true, true);
+ok(($r['json']['status'] ?? '') === 'ok' && $vcalled(), 'N2: automatické ověření 115 s po posledním → u dodavatele: ' . $r['raw']);
+att_set(2, 'ok', 'APPEK-JINY-KLIC');
+$vmark();
+$r = hb('192.168.1.95', null, null, true);
+ok(($r['json']['status'] ?? '') === 'ok' && $vcalled(), 'N2: poslední pokus s JINÝM klíčem (právě vložený nový klíč) → throttle se neuplatní: ' . $r['raw']);
+att_set($GAP_M + 5);
+$fh = fopen($ATT, 'c+');
+flock($fh, LOCK_EX);   // jiné zařízení právě ověřuje
+$vmark();
+$t0 = microtime(true);
+$r = hb('192.168.1.95', null, null, true);
+$dt = microtime(true) - $t0;
+flock($fh, LOCK_UN);
+fclose($fh);
+ok(($r['json']['status'] ?? '') === 'throttled' && ($r['json']['busy'] ?? null) === true && (int) ($r['json']['retry_in'] ?? 0) === 5 && !$vcalled() && $dt < 2,
+   sprintf('N2: souběžné ověření (jiné zařízení drží zámek pokusu) → busy za %.2f s, bez čekání a bez dodavatele: %s', $dt, $r['raw']));
+
+// ── F8 texty: zámková stránka (PHP) = overlay v obou pos.js; české uvozovky; žádné staré „core/POS jede dál“ (N3/L4)
+$jsA = git_file('HEAD', 'admin/pos.js');
+$jsP = git_file('HEAD', 'pos/pos.js');
+$blk = function (string $js): string {
+    $a = strpos($js, 'let _licP = null');
+    $b = strpos($js, 'function showLicenseLock');
+    return ($a !== false && $b !== false && $b > $a) ? substr($js, $a, $b - $a) : '';
+};
+$bA = $blk($jsA);
+ok($bA !== '' && $bA === $blk($jsP), 'licenční blok admin/pos.js = pos/pos.js (ověření, druhy, texty, stavový řádek)');
+// overlay zámku musí ležet nad VŠEMI vrstvami pokladny — panel K vyzvednutí (pos/pos-pickup.js, 100050–100060) ho dřív zakrýval
+$zOv = preg_match("/ov\.style\.cssText = 'position:fixed;inset:0;z-index:(\d+);/", $jsA, $mz) ? (int) $mz[1] : 0;
+$zMax = 0;
+foreach (['admin/pos.js', 'pos/pos.js', 'pos/pos-pickup.js', 'admin/pos-i18n.js', 'admin/pos.css', 'pos/pos.css', 'admin/pos.php', 'pos/index.php'] as $zf) {
+    preg_match_all('/z-index:\s*(\d+)/', git_file('HEAD', $zf), $mm);
+    foreach ($mm[1] as $zv) if ((int) $zv !== $zOv) $zMax = max($zMax, (int) $zv);
+}
+ok($zOv > 0 && $zOv > $zMax && str_contains($jsP, "inset:0;z-index:$zOv;"), "overlay zámku (z-index $zOv) leží v obou pokladnách nad všemi jejich vrstvami (nejvyšší jiná $zMax)");
+ok(str_contains($bA, "Date.now() - _licDoneAt < 60000 || document.getElementById('pos-license-lock')") && str_contains($bA, "auto ? '{\"auto\":1}' : '{}'")
+   && substr_count($jsA, 'licenseRecheck(true') === 1 && substr_count($jsP, 'licenseRecheck(true') === 1 && str_contains($jsA, '}, 120000);'),
+   'N2 klient: bez force výsledek z paměti (do 60 s / s otevřeným zámkem); dodavatele volá jen tlačítko a časovač 120 s ({"auto":1})');
+foreach (['license_pos_lock_kind(array $res, int $httpStatus = 402): string', 'license_pos_lock_texts(string $kind, array $res): array'] as $sig) {
+    $f = fn_src($recSrc, $sig);
+    ok($f !== '', "api/_license_recheck.php: $sig nalezena");
+    if ($f !== '') eval($f);
+}
+$jsN = str_replace("' + retry + '", 'klepněte na „Zkusit znovu“', $bA);
+foreach (['offline', 'error', 'disabled', 'key', 'blocked', 'unpaid', 'expired', 'revoked', 'locked'] as $kind) {
+    $t = license_pos_lock_texts($kind, []);
+    $whole = !in_array($kind, ['error', 'blocked'], true);   // tyhle dva skládají text ze zprávy serveru
+    ok(str_contains($jsN, "kind: '$kind'") && str_contains($jsN, "title: '{$t['title']}'") && (!$whole || str_contains($jsN, "'{$t['text']}'")),
+       "zámek „{$kind}“: nadpis" . ($whole ? ' i text' : '') . ' zámkové stránky = overlay v pos.js');
+}
+foreach (['Ověřeno v ', ' — pokladna je pořád zamčená.', 'Zkoušeno v ', ' — server nedostupný.', ' — ověření selhalo.', ' Další ověření za ',
+          'Licence se právě ověřuje z jiného zařízení — výsledek za pár sekund.', 'Ověřování licence je na této instalaci vypnuté.'] as $frag) {
+    ok(str_contains($recSrc, $frag) && str_contains($bA, $frag), "stavový řádek „{$frag}“: zámková stránka i pos.js");
+}
+$cases = [[402, ['status' => 'unreachable']], [402, ['status' => 'throttled', 'last_status' => 'unreachable', 'full_lock' => true]],
+          [402, ['error' => 'Server error', 'message' => 'x']], [402, ['status' => 'disabled', 'full_lock' => true]],
+          [402, ['status' => 'superseded', 'full_lock' => true]], [402, ['status' => 'ok', 'key_superseded' => true, 'pos_lock' => 'rental']],
+          [402, ['status' => 'pirate']], [423, ['status' => 'ok']], [402, ['status' => 'ok', 'enforce_ok' => false]],
+          [402, ['status' => 'ok', 'full_lock' => true]], [402, ['status' => 'throttled', 'last_status' => 'ok', 'pos_lock' => 'rental']],
+          [402, ['status' => 'ok', 'pos_lock' => 'expired']], [402, ['status' => 'ok', 'pos_lock' => 'revoked']], [402, ['status' => 'ok']]];
+$phpKinds = array_map(fn($c) => license_pos_lock_kind($c[1], $c[0]), $cases);
+ok($phpKinds === ['offline', 'offline', 'error', 'disabled', 'key', 'key', 'blocked', 'blocked', 'blocked', 'unpaid', 'unpaid', 'expired', 'revoked', 'locked'],
+   'druhy zámku (PHP) v pořadí offline / error / disabled / key / blocked / unpaid / expired / revoked / locked: ' . json_encode($phpKinds));
+$node = '';
+foreach (['/usr/local/bin/node', '/opt/homebrew/bin/node', trim((string) shell_exec('command -v node 2>/dev/null'))] as $c) {
+    if ($c !== '' && is_executable($c)) { $node = $c; break; }
+}
+$fnLock = preg_match('/function licenseLockInfo\(httpStatus, lic\) \{.*?\n  \}\n/s', $bA, $m) ? $m[0] : '';
+ok($fnLock !== '', 'pos.js: licenseLockInfo nalezena');
+if ($node !== '' && $fnLock !== '') {
+    file_put_contents("$TMP/kinds.js", $fnLock . "\nconst c = JSON.parse(process.argv[2]);\n"
+        . "process.stdout.write(JSON.stringify(c.map(x => licenseLockInfo(x[0], x[1]).kind)));\n");
+    $jsKinds = json_decode((string) shell_exec(escapeshellarg($node) . ' ' . escapeshellarg("$TMP/kinds.js") . ' ' . escapeshellarg(json_encode($cases)) . ' 2>&1'), true);
+    ok($jsKinds === $phpKinds, 'druh zámku pro ' . count($cases) . ' odpovědí: PHP (license_pos_lock_kind) = pos.js (licenseLockInfo přes node): ' . json_encode($jsKinds));
+} else {
+    echo "  (node nenalezen — porovnání druhů zámku PHP ↔ pos.js přeskočeno)\n";
+}
+foreach (['api/_license_recheck.php' => $recSrc, 'admin/pos.js' => $jsA, 'pos/pos.js' => $jsP] as $f => $src) {
+    ok(str_contains($src, '„Zkusit znovu“') && !str_contains($src, '„Zkusit znovu"') && !str_contains($src, 'Nastavení → Licence'),
+       "$f: „Zkusit znovu“ s českou koncovou uvozovkou, žádné „Nastavení → Licence“");
+}
+$adminJs = git_file('HEAD', 'admin/admin.js');
+ok(str_contains($adminJs, 'placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma') && str_contains($adminJs, 'Core a balíček zdarma běží dál'),
+   'admin banner (vypršelá / odvolaná licence): POS Kasa vypnutá, pokud není balíčkem zdarma (N3/L4)');
+$stale = trim((string) shell_exec('git -C ' . escapeshellarg($repo) . " grep --untracked -n -e 'core/POS jede' -e 'core a POS jedou' -e 'core a pokladna jedou'"
+    . " -e 'POS) jede dál' -- api admin/src admin/admin.js admin/pos.js pos vendor 2>/dev/null"));
+ok($stale === '', 'žádné staré znění „core / POS jede dál“ (POS Kasa je placený balíček Restaurace): ' . $stale);
 
 // ═════ chyby serverů ═════
 section('servery');

@@ -44,4 +44,5 @@ scripts/i18n_missing.json
 api/.pirate-flag
 api/.license-state.json
 api/.heartbeat-last
+api/.license-attempt.json
 api/.check-install-key

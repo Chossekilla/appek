@@ -1413,7 +1413,9 @@ window._licenseLockRecheck = async function(status, opts) {
   try { sessionStorage.setItem(TKEY, String(Date.now())); } catch (e) {}
   let r = null;
   try { r = await triggerLicenseHeartbeatIfDue(true); } finally { window._licenseRecheckBusy = false; }
-  if (r && r.full_lock === false && r.enforce_ok !== false && r.status !== 'pirate' && r.status !== 'throttled') {
+  // 🆕 v3.0.657 — server throttluje ověření per instalace i pro admina; i odpověď „throttled" (před chvílí ověřila
+  //   pokladna / jiné zařízení) nese AKTUÁLNÍ stav zámků → když je odemčeno, obnov stránku i tak
+  if (r && r.full_lock === false && r.enforce_ok !== false && r.status !== 'pirate') {
     location.reload();   // odemčeno → načti appku znovu (overlaye pryč, data čerstvá)
     return;
   }
@@ -2625,7 +2627,10 @@ async function api(path, opts = {}) {
     //   Vynuť ověření licence u dodavatele (throttle uvnitř) → po zaplacení / vyřešení se appka
     //   odemkne hned, ne až další den. Neblokuje (chyba se vyhodí normálně dál).
     //   Jen s markerem license_lock (402 vrací i gating balíčků — to není zámek licence).
+    // 🐛 v3.0.657 — 'expired' / 'revoked' (admin_pos.php: licence vypnula jen POS Kasu = placený balíček) NEjsou
+    //   zámek celé appky → žádné ověření ani overlay pronájmu (jinak reload ve smyčce); vypršení hlásí banner balíčků.
     if ((res.status === 402 || res.status === 423) && data && data.license_lock && typeof window._licenseLockRecheck === 'function'
+        && data.license_lock !== 'expired' && data.license_lock !== 'revoked'
         && !String(path).startsWith('license_heartbeat.php')) {
       try { window._licenseLockRecheck(res.status); } catch (e) {}
     }
@@ -19825,11 +19830,16 @@ window.loadBalicky = async function() {
     } else if (_val.expiry_state === 'grace') {
       expiryBanner = `<div style="background:#FEE2E2;border-left:3px solid #991B1B;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#991B1B">🔴 <strong>Licence vypršela ${esc(_val.valid_until || '')}.</strong> Balíčky ještě jedou ${_dStr(_dl)} (grace období), pak se vypnou. Obnov u dodavatele.</div>`;
     } else if (_val.expiry_state === 'expired') {
-      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ <strong>Licence vypršela ${esc(_val.valid_until || '')} — placené balíčky jsou vypnuté.</strong> Core (objednávky, fakturace, POS) jede dál. Obnov licenci u dodavatele.</div>`;
+      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ <strong>Licence vypršela ${esc(_val.valid_until || '')} — placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma.</strong> Core a balíček zdarma běží dál. Obnov licenci u dodavatele.</div>`;
     }
     // 🆕 v3.0.655 (L4) — odvolaná licence (lokální / LAN instalace; veřejnou odvolání zamkne celou)
+    // 🐛 v3.0.657 (N3) — POS Kasa je placený balíček (Restaurace) → po odvolání / vypršení jede jen jako balíček
+    //   zdarma; u pronájmu balíček zdarma neplatí (package_enabled) → bez něj
     if (_val.revoked) {
-      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ <strong>Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté.</strong> Core (objednávky, fakturace, POS) jede dál. Kontaktujte dodavatele.</div>` + expiryBanner;
+      const _revTxt = _val.rental
+        ? '<strong>Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté, včetně POS Kasy.</strong> Core běží dál.'
+        : '<strong>Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma.</strong> Core a balíček zdarma běží dál.';
+      expiryBanner = `<div style="background:#E5E7EB;border-left:3px solid #374151;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#374151">⛔ ${_revTxt} Kontaktujte dodavatele.</div>` + expiryBanner;
     }
 
     host.innerHTML = `

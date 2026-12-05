@@ -154,7 +154,7 @@ function vendor_hb_dev_reply(PDO $pdo, string $key, array $hb): array {
         return $reply;
     }
     // 🐛 v3.0.655 (L4) — ODVOLÁNÍ = jen záměrný krok dodavatele (vendor_licenses.status 'revoked'). Klient pak
-    //   vypne placené balíčky (core a POS jedou). NIKDY podle lock_state: ten se nastaví sám po 3 neshodách
+    //   vypne placené balíčky (core a balíček zdarma jedou; POS Kasa jen jako balíček zdarma). NIKDY podle lock_state: ten se nastaví sám po 3 neshodách
     //   otisku (hybrid LAN + cloud, migrace serveru) a vracel by falešné zámky. Výzva k novému klíči
     //   u odvolané licence nedává smysl (i nový klíč je odvolaný).
     $revoked = ($row['status'] ?? '') === 'revoked';
@@ -201,7 +201,11 @@ function vendor_hb_dev_reply(PDO $pdo, string $key, array $hb): array {
         'reason'         => $superseded ? 'key_superseded' : ($revoked ? 'revoked' : null),
         'message'        => $superseded
             ? 'Dodavatel vydal pro tuto licenci nový klíč (změna balíčků). Vložte ho v Nastavení → Balíčky → Aktualizovat klíč.'
-            : ($revoked ? 'Licence byla dodavatelem odvolána — placené balíčky jsou vypnuté, core a pokladna jedou dál.' : $reply['message']),
+            // 🐛 v3.0.657 (N3) — POS Kasa je placený balíček (Restaurace): jede dál jen jako balíček zdarma (ne u pronájmu)
+            : ($revoked ? (!empty($row['rental'])
+                ? 'Licence byla dodavatelem odvolána — core běží dál; placené balíčky jsou vypnuté, včetně POS Kasy.'
+                : 'Licence byla dodavatelem odvolána — core a balíček zdarma běží dál; placené balíčky jsou vypnuté, včetně POS Kasy, pokud není balíčkem zdarma.')
+              : $reply['message']),
         'expires_at'     => vendor_hb_expires($row),
         'free_package'   => $row['free_package'] ?? null,
         'rental'         => !empty($row['rental']) ? 1 : 0,
@@ -371,7 +375,7 @@ try {
             } else {
                 // 🆕 v3.0.302 — VYPRŠENÍ (status='expired') NENÍ pirátství: nepadá do pirate větve.
                 //   Heartbeat vrátí status='ok' + license_status='expired' + expires_at → appka udělá
-                //   grace (14 dní, balíčky ještě jedou) a pak vypne JEN balíčky (core/POS jede dál).
+                //   grace (14 dní, balíčky ještě jedou) a pak vypne JEN placené balíčky (core a balíček zdarma jedou dál).
                 //   Fingerprint binding (anti-piracy) běží i tak — vypršelá licence na cizí doméně = pirát.
                 // 🆕 v2.6.1 — FINGERPRINT BINDING (anti-piracy enforcement)
                 //

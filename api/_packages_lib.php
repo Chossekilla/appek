@@ -34,7 +34,8 @@ if (!function_exists('package_enabled')) {
         }
         if (!license_has_package($key)) return false;
         // 🆕 v3.0.301 — po vypršení roční licence (po grace období) se add-on balíčky VYPNOU
-        //   (core/POS jede dál). Řídí valid_until z heartbeatu, viz _license_enforce.php.
+        //   (core a balíček zdarma jedou dál; POS Kasa = balíček Restaurace → jen jako balíček zdarma).
+        //   Řídí valid_until z heartbeatu, viz _license_enforce.php (license_pos_lock = proč je pokladna zamčená).
         if (!function_exists('license_packages_active')) {
             $enf = __DIR__ . '/_license_enforce.php';
             if (is_file($enf)) { require_once $enf; }

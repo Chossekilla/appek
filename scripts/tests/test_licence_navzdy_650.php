@@ -292,11 +292,14 @@ foreach ($tags as $i => $tag) {
     $ref = $tag === 'HEAD' ? '' : $tag;
     $enf = $ref === '' ? file_get_contents($repo . '/api/_license_enforce.php') : shell_exec('git show ' . escapeshellarg("$ref:api/_license_enforce.php") . ' 2>/dev/null');
     $hbc = $ref === '' ? file_get_contents($repo . '/api/license_heartbeat.php') : shell_exec('git show ' . escapeshellarg("$ref:api/license_heartbeat.php") . ' 2>/dev/null');
+    // v3.0.657: tělo heartbeatu je v api/_license_recheck.php (license_heartbeat_run) → hledej v obou souborech
+    if ($hbc) $hbc .= (string) ($ref === '' ? @file_get_contents($repo . '/api/_license_recheck.php') : shell_exec('git show ' . escapeshellarg("$ref:api/_license_recheck.php") . ' 2>/dev/null'));
     if (!$enf || !$hbc) { ok(false, "$tag: nelze načíst zdroj"); continue; }
     // license_validity z dané verze (stav podstrčený místo souboru)
     if (!preg_match('/function license_validity\(\): array \{.*?\n\}/s', $enf, $mv)) { ok(false, "$tag: license_validity nenalezena"); continue; }
     $fn = 'lv_' . $i;
-    eval(str_replace(['function license_validity(): array', 'license_state_load()'], ["function $fn(): array", '$GLOBALS[\'__state\']'], $mv[0]));
+    // v3.0.657 (N1): license_validity volá license_is_dev_host() → tady produkční host (stav bez grace_from, výsledek stejný)
+    eval(str_replace(['function license_validity(): array', 'license_state_load()', 'license_is_dev_host()'], ["function $fn(): array", '$GLOBALS[\'__state\']', 'false'], $mv[0]));
     // přiřazení valid_until z dané verze (výraz za 'valid_until' => až po čárku na konci výrazu)
     if (!preg_match("/'valid_until'\s*=>\s*(.*?),\s*\n\s*(?:\/\/[^\n]*\n\s*)*'/s", $hbc, $mx)) { ok(false, "$tag: výraz valid_until nenalezen"); continue; }
     $expr = $mx[1];
