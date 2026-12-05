@@ -89,26 +89,14 @@ function stripe_webhook_done_reason(array $order): string {
 }
 
 /**
- * 🔔 v3.0.654 (S5) — platba, kterou objednávka nepotřebovala (dřív tiché 200 „already paid"): poznámka + audit
+ * 🔔 v3.0.654 (S5) — platba, kterou objednávka nepotřebovala (dřív tiché 200 „already paid“): poznámka + audit
  *   k objednávce a upozornění dodavateli k vrácení — jednou na objednávku a platbu (shop_payment_problem).
- *   $why: 'paid' | 'refunded' | 'license_exists' | 'repaired' (zaplacená jinak bez licence, teď dokončená)
+ *   $why: 'paid' | 'refunded' | 'repaired' (zaplacená jinak bez licence, teď dokončená)
+ *   v3.0.656 — texty jsou společné se GoPay (shop_extra_payment_report); 'license_exists' hlásí shop_fulfil_notify.
  */
 function stripe_webhook_report(PDO $pdo, array $order, array $pay, string $why): string {
-    $orderNo = (string) ($order['order_no'] ?? '');
-    $plat    = 'platba Stripe ' . stripe_webhook_amount_text($pay) . ' (' . (($pay['payment_id'] ?? '') ?: '—') . ')';
-    $prev    = ((string) ($order['payment_id'] ?? '')) ?: 'žádná';
-    $what = match ($why) {
-        'refunded'       => "Přišla $plat k objednávce, která už je VRÁCENÁ — peníze jsou na účtu znovu. "
-                          . 'Licenci nevystavuji; platbu vrať v administraci Stripe.',
-        'license_exists' => "Přišla $plat ke zrušené objednávce, která už licenci má (#" . (int) ($order['license_id'] ?? 0) . '). '
-                          . 'Druhou licenci nevystavuji — zkontroluj licenci; pokud platbu nechceš přijmout, vrať ji v administraci Stripe.',
-        'repaired'       => "Přišla $plat k objednávce, která už byla zaplacená jinak (uložená platba: $prev), ale nebyla dokončená. "
-                          . 'Teď se dokončila — pokud zákazník platil dvakrát, jednu platbu vrať.',
-        default          => "Přišla další $plat k objednávce, která už je zaplacená (uložená platba: $prev). "
-                          . 'Licenci podruhé nevystavuji — pokud jde o druhou platbu, vrať ji v administraci Stripe.',
-    };
-    return shop_payment_problem($pdo, $order, (string) ($pay['payment_id'] ?? ''), 'stripe_webhook', $what,
-        'APPEK — platba navíc k objednávce ' . $orderNo . ' (vrátit?)', "Objednávka $orderNo.\n\n$what");
+    return shop_extra_payment_report($pdo, $order, (string) ($pay['payment_id'] ?? ''), stripe_webhook_amount_text($pay),
+                                     'Stripe', $why, 'stripe_webhook');
 }
 
 /**
@@ -170,9 +158,9 @@ function stripe_webhook_handle(PDO $pdo, string $payload, string $sigHeader): ar
         }
     } elseif (!$same && $status === 'paid' && !empty($res['repaired'])) {
         stripe_webhook_report($pdo, $res['order'] ?? $order, $pay, 'repaired');   // zaplacená jinak, licence chyběla
-    } elseif (!$same && $status === 'cancelled' && $res['status'] === 'license_exists') {
-        stripe_webhook_report($pdo, $res['order'] ?? $order, $pay, 'license_exists');
     }
+    // zrušená objednávka s licencí, znovu zaplacená ('license_exists'): hlásí shop_fulfil_notify — v3.0.656 pro KAŽDOU cestu
+    //   (dřív jen tady, a jen když webhook předběhl ověření po návratu)
     return [200, $res['text']];
 }
 
@@ -189,7 +177,7 @@ function stripe_webhook_fulfil(PDO $pdo, array $order, string $paymentId, string
         $res = shop_fulfil_order($pdo, (int) $order['id'], $paymentId !== '' ? $paymentId : null,
                                  "Auto-generated z $via · order $orderNo", 'stripe_webhook');
     } catch (Throwable $e) {
-        shop_fulfil_failure($pdo, $order, 'stripe_webhook', $e);   // upozornění dodavateli (max 1× za 6 h)
+        shop_fulfil_failure($pdo, $order, 'stripe_webhook', $e, $paymentId);   // poznámka + upozornění dodavateli (max 1× za 6 h)
         throw $e;
     }
     $emailOk = shop_fulfil_notify($pdo, $res, 'stripe_webhook');

@@ -12,6 +12,7 @@
 require_once __DIR__ . '/_lib.php';
 require_once __DIR__ . '/_layout.php';
 require_once __DIR__ . '/_mail.php';
+require_once __DIR__ . '/../api/_shop_pricing_lib.php';   // v3.0.656 — značky plateb (N2), shop_fulfil_order
 
 $user = vendor_require_login();
 $pdo  = vendor_db();
@@ -38,8 +39,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$order) throw new Exception('Objednávka neexistuje.');
 
         if ($action === 'mark_paid') {
-            $pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'paid', paid_at = NOW() WHERE id = :id")
-                ->execute(['id' => $orderId]);
+            // 🔒 v3.0.656 — jen NEvyřízenou objednávku (dřív bezpodmínečně) + u platby, kterou brána potvrdila, ale vystavení
+            //   spadlo (poznámka „PLATBA PŘIJATA – LICENCE NEVYSTAVENA [id]"), i id té platby — viz shop_mark_paid_manual
+            $failedPid = shop_mark_paid_manual($pdo, $order);
+            if ($failedPid !== null) $order['payment_id'] = $failedPid;
             vendor_audit($pdo, $user, 'shop_mark_paid', null, $order['order_no']);
             $flash_ok = "Objednávka označena jako zaplacena. Můžeš teď vygenerovat licenci.";
             // 🆕 v3.0.597 — prodloužení z my.appek.cz zaplacené PŘEVODEM → prodluž stávající licenci hned
@@ -111,7 +114,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $tpl = vendor_mail_template_license($licenseData, $order);
                 $emailSent = vendor_send_mail(
                     $order['customer_email'],
-                    '🔑 Vaše APPEK licence — ' . $key,
+                    '🔑 Vaše APPEK licence je připravená',   // v3.0.656 — klíč NE do předmětu (vidí ho náhledy a notifikace), jako shop_fulfil_notify
                     $tpl['html'],
                     $tpl['text'],
                     null,
@@ -320,6 +323,17 @@ if ($detailId > 0) {
         </div>
       </div>
 
+      <?php if (shop_fulfil_failed_open($detail)): /* v3.0.656 (N2) — viz shop_fulfil_failure */ ?>
+        <div style="margin-top:14px;padding:12px 16px;background:#fdecea;border:1px solid #f5c2c0;border-radius:10px;color:#7a1015">
+          <strong>⚠️ Platba přijata – licence nevystavena.</strong> Platební brána platbu potvrdila<?= ($fpid = shop_fulfil_failed_payment_id($detail)) ? ' (' . htmlspecialchars($fpid) . ')' : '' ?>,
+          ale vystavení selhalo. Brána to zkouší znovu; když se objednávka nedokončí sama:
+          <?= (int) ($detail['renew_license_id'] ?? 0) > 0
+                ? '<strong>Označit jako zaplaceno</strong> (tím se prodloužení provede).'
+                : '<strong>Označit jako zaplaceno</strong> → <strong>Vygenerovat licenci</strong>.' ?>
+          Objednávku neruš — zákazník zaplatil.
+        </div>
+      <?php endif; ?>
+
       <?php if ($detail['notes']): ?>
         <div style="margin-top:14px;padding:12px 16px;background:#fafafa;border-radius:10px">
           <strong style="font-size:12px;text-transform:uppercase;color:#86868b">Poznámka</strong><br>
@@ -328,7 +342,8 @@ if ($detailId > 0) {
       <?php endif; ?>
 
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:18px;padding-top:18px;border-top:1px solid #e5e5e7">
-        <?php if ($detail['payment_status'] === 'pending'): ?>
+        <?php $n2open = shop_fulfil_failed_open($detail); /* v3.0.656 (N2) — platba přišla, licence chybí */ ?>
+        <?php if ($detail['payment_status'] === 'pending' || ($n2open && in_array($detail['payment_status'], ['failed', 'cancelled'], true))): ?>
           <form method="POST" style="display:inline">
             <?php vendor_csrf_field(); ?>
             <input type="hidden" name="action" value="mark_paid">
@@ -336,7 +351,9 @@ if ($detailId > 0) {
             <input type="hidden" name="detail" value="1">
             <button type="submit" class="btn-master primary">✅ Označit jako zaplaceno</button>
           </form>
-          <form method="POST" style="display:inline" onsubmit="return confirm('Zrušit objednávku?')">
+        <?php endif; ?>
+        <?php if ($detail['payment_status'] === 'pending'): ?>
+          <form method="POST" style="display:inline" onsubmit="return confirm(<?= htmlspecialchars(json_encode($n2open ? 'Platba k objednávce PŘIŠLA (licence se nevystavila). Opravdu zrušit? Platbu pak vrať v platební bráně.' : 'Zrušit objednávku?', JSON_UNESCAPED_UNICODE)) ?>)">
             <?php vendor_csrf_field(); ?>
             <input type="hidden" name="action" value="mark_cancelled">
             <input type="hidden" name="id" value="<?= (int) $detail['id'] ?>">
@@ -420,6 +437,9 @@ if ($detailId > 0) {
             <?php endif; ?>
             <?php if (str_contains((string) ($o['notes'] ?? ''), 'PLATBA K VYŘEŠENÍ')): /* v3.0.654 — viz shop_payment_problem */ ?>
               <br><span title="Přišla platba navíc nebo nesedí s objednávkou — zkontroluj ji, případně vrať (poznámka v detailu objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ platba k vyřešení</span>
+            <?php endif; ?>
+            <?php if (shop_fulfil_failed_open($o)): /* v3.0.656 (N2) — viz shop_fulfil_failure */ ?>
+              <br><span title="Platba přišla, ale licence se nevystavila — brána to zkouší znovu; jinak dokonči ručně (detail objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ platba přijata – licence nevystavena</span>
             <?php endif; ?></td>
           <td>
             <?php if ($o['license_key']): ?>

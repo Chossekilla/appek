@@ -67,6 +67,12 @@ const urlParams = new URLSearchParams(window.location.search);
 const orderNo = urlParams.get('order');
 const sessionId = urlParams.get('session_id'); // Stripe vrací cs_live_/cs_test_
 const root = document.getElementById('root');
+// v3.0.656 — obnova licence z portálu my.appek.cz (platí přes GoPay a vrací se sem s ?order=APPEK-REN-…)
+const isRenewalOrder = /^APPEK-REN-/.test(orderNo || '');
+const PORTAL_URL = 'https://my.appek.cz/';
+// v3.0.656 — číslo objednávky jde z URL do innerHTML → escapovat (odkaz s ?order=<img onerror=…> by jinak spustil cizí skript)
+const escHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const orderNoHtml = orderNo ? `<div class="order-no">${escHtml(orderNo)}</div>` : '';
 
 // ─── i18n ─── (v2.9.202 — generic platební bránu, ne GoPay)
 const PAY_I18N = {
@@ -75,19 +81,34 @@ const PAY_I18N = {
     e_title: 'Platba neproběhla', e_body: 'Platba byla zrušena nebo selhala.', e_retry: '🔄 Zkusit znovu', e_home: '← Domů',
     p_title: 'Platba se zpracovává', p_body: 'Banka ještě potvrzuje platbu. Můžete tuto stránku zavřít — licenci pošleme na e-mail jakmile se platba potvrdí (obvykle do 5 minut).',
     check_title: 'Ověřujeme platbu…', check_body: 'Vyčkejte prosím chvíli, kontaktujeme platební bránu…',
-    err_missing: 'Chybí číslo objednávky.' },
+    err_missing: 'Chybí číslo objednávky.',
+    r_title: 'Prodloužení zaplaceno!', r_body: 'Děkujeme. Licence je prodloužená a potvrzení s novou platností jsme poslali na váš e-mail. Aplikace si novou platnost načte sama do pár minut.',
+    r_back: '→ Zpět do zákaznického portálu',
+    rp_body: 'Banka ještě potvrzuje platbu. Můžete tuto stránku zavřít — jakmile se platba potvrdí, licenci prodloužíme a potvrzení pošleme na e-mail (obvykle do 5 minut).',
+    na_title: 'Platba přijata', na_body: 'Prodloužení se nedalo provést automaticky (licence ho nepotřebuje, nebo není aktivní). Ozveme se vám e-mailem a platbu vyřešíme.',
+    help: '<strong>Dotazy?</strong> Napište na <a href="mailto:support@appek.cz" style="color:#BA7517">support@appek.cz</a>' },
   en: { s_title: 'Payment received!', s_body: 'Thank you. Your license key has been generated and sent to your e-mail.',
     s_back: '→ Back to APPEK', s_email: '📧 Key will arrive by e-mail shortly. If it does not, check spam.',
     e_title: 'Payment failed', e_body: 'Payment was cancelled or failed.', e_retry: '🔄 Try again', e_home: '← Home',
     p_title: 'Payment processing', p_body: 'Bank is still confirming payment. You can close this page — we will send the license by e-mail once payment confirms (usually within 5 min).',
     check_title: 'Verifying payment…', check_body: 'Please wait a moment, contacting payment gateway…',
-    err_missing: 'Missing order number.' },
+    err_missing: 'Missing order number.',
+    r_title: 'Renewal paid!', r_body: 'Thank you. Your license has been extended and we have sent a confirmation with the new expiry date to your e-mail. The app picks up the new date by itself within a few minutes.',
+    r_back: '→ Back to the customer portal',
+    rp_body: 'Bank is still confirming payment. You can close this page — once payment confirms we will extend your license and send a confirmation by e-mail (usually within 5 min).',
+    na_title: 'Payment received', na_body: 'The renewal could not be applied automatically (the license does not need it or is not active). We will contact you by e-mail and settle the payment.',
+    help: '<strong>Questions?</strong> Write to <a href="mailto:support@appek.cz" style="color:#BA7517">support@appek.cz</a>' },
   es: { s_title: '¡Pago recibido!', s_body: 'Gracias. Su clave de licencia se ha generado y enviado a su correo.',
     s_back: '→ Volver a APPEK', s_email: '📧 La clave llegará pronto por correo. Si no llega, revise spam.',
     e_title: 'Pago fallido', e_body: 'El pago fue cancelado o falló.', e_retry: '🔄 Intentar de nuevo', e_home: '← Inicio',
     p_title: 'Pago en proceso', p_body: 'El banco aún está confirmando el pago. Puede cerrar esta página — enviaremos la licencia por correo cuando el pago se confirme (normalmente en 5 min).',
     check_title: 'Verificando pago…', check_body: 'Espere un momento, contactando pasarela de pago…',
-    err_missing: 'Falta número de pedido.' },
+    err_missing: 'Falta número de pedido.',
+    r_title: '¡Renovación pagada!', r_body: 'Gracias. Su licencia ha sido renovada y le hemos enviado la confirmación con la nueva fecha a su correo. La aplicación cargará la nueva fecha sola en unos minutos.',
+    r_back: '→ Volver al portal del cliente',
+    rp_body: 'El banco aún está confirmando el pago. Puede cerrar esta página — cuando el pago se confirme, renovaremos la licencia y le enviaremos la confirmación por correo (normalmente en 5 min).',
+    na_title: 'Pago recibido', na_body: 'La renovación no se pudo aplicar automáticamente (la licencia no la necesita o no está activa). Le contactaremos por correo y resolveremos el pago.',
+    help: '<strong>¿Preguntas?</strong> Escriba a <a href="mailto:support@appek.cz" style="color:#BA7517">support@appek.cz</a>' },
 };
 let lang = (localStorage.getItem('appek_lang') || 'cs').toLowerCase();
 if (!['cs','en','es'].includes(lang)) lang = 'cs';
@@ -96,7 +117,8 @@ const t = PAY_I18N[lang] || PAY_I18N.cs;
 // Initial checking state with i18n
 root.innerHTML = `<div class="icon">⏳</div><h1>${t.check_title}</h1><p>${t.check_body}</p>`;
 
-function renderSuccess() {
+function renderSuccess(isRenewal) {
+  if (isRenewal) { renderRenewalSuccess(); return; }   // v3.0.656 — obnova: klíč se nemění, nic se neinstaluje
   // 🆕 v2.9.200 — bohatší success: order info + "Co dál" kroky
   const nextSteps = lang === 'en' ? {
     title: '📥 What\'s next?',
@@ -135,7 +157,7 @@ function renderSuccess() {
       <div class="icon">✅</div>
       <h1>${t.s_title}</h1>
       <p>${t.s_body}</p>
-      ${orderNo ? `<div class="order-no">${orderNo}</div>` : ''}
+      ${orderNoHtml}
 
       <div style="background:#f5f5f7;border-radius:10px;padding:16px 20px;margin:24px 0;text-align:left">
         <div style="font-size:14px;font-weight:700;margin-bottom:10px">${nextSteps.title}</div>
@@ -152,15 +174,40 @@ function renderSuccess() {
       <div class="checking">${t.s_email}</div>
     </div>`;
 }
+// v3.0.656 — obnova z portálu my.appek.cz provedená: licence prodloužená, potvrzení odešlo e-mailem
+function renderRenewalSuccess() {
+  root.innerHTML = `
+    <div class="success">
+      <div class="icon">✅</div>
+      <h1>${t.r_title}</h1>
+      <p>${t.r_body}</p>
+      ${orderNoHtml}
+      <div style="margin-top:24px"><a href="${PORTAL_URL}" class="btn">${t.r_back}</a></div>
+      <p style="font-size:12px;color:#86868b;margin:16px 0 0">${t.help}</p>
+    </div>`;
+}
+// v3.0.656 — zaplacená obnova, která se NEprovedla (licence navždy / odvolaná): žádný úspěch ani konverze;
+//   dodavatel dostal upozornění a platbu vyřeší (vendor_apply_renewal)
+function renderRenewalNotApplied() {
+  root.innerHTML = `
+    <div class="pending">
+      <div class="icon">ℹ️</div>
+      <h1>${t.na_title}</h1>
+      <p>${t.na_body}</p>
+      ${orderNoHtml}
+      <div style="margin-top:24px"><a href="${PORTAL_URL}" class="btn">${t.r_back}</a></div>
+      <p style="font-size:12px;color:#86868b;margin:16px 0 0">${t.help}</p>
+    </div>`;
+}
 function renderError(msg) {
   root.innerHTML = `
     <div class="error">
       <div class="icon">❌</div>
       <h1>${t.e_title}</h1>
       <p>${msg || t.e_body}</p>
-      ${orderNo ? `<div class="order-no">${orderNo}</div>` : ''}
+      ${orderNoHtml}
       <div style="margin-top:24px">
-        <a href="/checkout.html" class="btn">${t.e_retry}</a>
+        <a href="${isRenewalOrder ? PORTAL_URL : '/checkout.html'}" class="btn">${t.e_retry}</a>
         <a href="/" class="btn secondary">${t.e_home}</a>
       </div>
     </div>`;
@@ -170,9 +217,9 @@ function renderPending() {
     <div class="pending">
       <div class="icon">⏳</div>
       <h1>${t.p_title}</h1>
-      <p>${t.p_body}</p>
-      ${orderNo ? `<div class="order-no">${orderNo}</div>` : ''}
-      <div style="margin-top:24px"><a href="/" class="btn">${t.s_back}</a></div>
+      <p>${isRenewalOrder ? t.rp_body : t.p_body}</p>
+      ${orderNoHtml}
+      <div style="margin-top:24px"><a href="${isRenewalOrder ? PORTAL_URL : '/'}" class="btn">${isRenewalOrder ? t.r_back : t.s_back}</a></div>
     </div>`;
 }
 
@@ -220,7 +267,9 @@ function firePurchaseConversion(orderNo, valueCzk) {
       const r = await fetch('/api/stripe_session_verify.php?session_id=' + encodeURIComponent(sessionId) + (orderNo ? '&order=' + encodeURIComponent(orderNo) : ''));
       if (r.ok) {
         const j = await r.json();
-        if (j.ok && j.status === 'paid') { renderSuccess(); firePurchaseConversion(orderNo || j.order_no, j.total_kc); return; }
+        if (j.ok && j.status === 'paid') { renderSuccess(isRenewalOrder); firePurchaseConversion(orderNo || j.order_no, j.total_kc); return; }
+        // v3.0.656 — zaplacená obnova, která se neprovedla: žádný úspěch ani konverze
+        if (j.ok && j.status === 'renewal_not_applied') { renderRenewalNotApplied(); return; }
         if (j.status === 'failed') { renderError(t.e_body); return; }
         // status === 'pending' → spadne do polling loop níže
       }
@@ -234,8 +283,11 @@ function firePurchaseConversion(orderNo, valueCzk) {
       const r = await fetch('/api/shop_status.php?order=' + encodeURIComponent(orderNo));
       if (r.ok) {
         const j = await r.json();
+        // v3.0.656 — zaplacená obnova, která se neprovedla (licence navždy / odvolaná): žádný úspěch ani konverze
+        if (j.renewal_not_applied) { renderRenewalNotApplied(); return; }
         // v3.0.654 — úspěch až s licencí: „paid" bez license_id = vystavení ještě běží / spadlo (brána ho zopakuje)
-        if (j.payment_status === 'paid' && j.has_license) { renderSuccess(); firePurchaseConversion(orderNo, j.total_kc); return; }
+        //   v3.0.656 — i obnova z portálu (APPEK-REN-…): has_license = doručeno (u obnovy provedené prodloužení)
+        if (j.payment_status === 'paid' && j.has_license) { renderSuccess(j.renewal || isRenewalOrder); firePurchaseConversion(orderNo, j.total_kc); return; }
         if (j.payment_status === 'cancelled' || j.payment_status === 'failed') {
           renderError(t.e_body); return;
         }

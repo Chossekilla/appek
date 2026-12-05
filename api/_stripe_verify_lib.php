@@ -62,6 +62,11 @@ function stripe_verify_paid(array $order, string $note = ''): array {
     return [200, $out];
 }
 
+/** v3.0.656 — zaplacená obnova, která se NEprovedla: ok, ale ne 'paid' → payment-done neukáže úspěch ani nespustí konverzi. */
+function stripe_verify_renewal_not_applied(array $order): array {
+    return [200, ['ok' => true, 'status' => 'renewal_not_applied', 'order_no' => (string) $order['order_no']]];
+}
+
 /**
  * Ověří návrat z Checkout a zaplacenou objednávku dokončí. Vrací [HTTP kód, odpověď (pole pro JSON)].
  * $fetchSession(string $sessionId): array — Checkout Session ve tvaru stripe_get_session()
@@ -79,7 +84,11 @@ function stripe_verify_handle(PDO $pdo, string $sessionId, string $orderNo, stri
 
     $status = (string) $order['payment_status'];
     // hotová objednávka → rovnou z DB (obnovení stránky po zaplacení; payment_id už je PaymentIntent)
-    if ($status === 'paid' && !empty($order['license_id'])) return stripe_verify_paid($order, 'already_processed');
+    if ($status === 'paid' && !empty($order['license_id'])) {
+        // v3.0.656 — zaplacená obnova, která se NEprovedla, není úspěch (konverze se nespustí, dodavatel platbu vrátí)
+        if (shop_renewal_not_applied($order)) return stripe_verify_renewal_not_applied($order);
+        return stripe_verify_paid($order, 'already_processed');
+    }
     if ($status === 'refunded') return [200, ['ok' => true, 'status' => 'refunded', 'order_no' => $orderNo]];
 
     // session musí patřit objednávce: stripe_init ji uložil do payment_id. Výjimka: zaplacená BEZ licence
@@ -122,7 +131,7 @@ function stripe_verify_handle(PDO $pdo, string $sessionId, string $orderNo, stri
         $res = shop_fulfil_order($pdo, (int) $order['id'], $payId,
                                  "Auto-generated z stripe_session_verify (Stripe) · order $orderNo", 'stripe_session_verify');
     } catch (Throwable $e) {
-        shop_fulfil_failure($pdo, $order, 'stripe_session_verify', $e);   // upozornění dodavateli (max 1× za 6 h)
+        shop_fulfil_failure($pdo, $order, 'stripe_session_verify', $e, $payId);   // poznámka + upozornění dodavateli (max 1× za 6 h)
         return [500, ['ok' => false, 'error' => 'server_error']];
     }
     shop_fulfil_notify($pdo, $res, 'stripe_session_verify', 'shop_auto_paid_verify');
@@ -134,9 +143,11 @@ function stripe_verify_handle(PDO $pdo, string $sessionId, string $orderNo, stri
     if (($now['payment_status'] ?? '') !== 'paid' || empty($now['license_id'])) {
         return [200, ['ok' => true, 'status' => 'pending', 'order_no' => $orderNo]];
     }
+    // v3.0.656 — zaplacená obnova, která se NEprovedla (licence navždy / odvolaná / smazaná): dřív „paid" + note → děkovná
+    //   stránka hlásila úspěch a spustila konverzi. Teď vlastní stav; poznámka u objednávky platí i pro pozdější dotazy.
+    if ($res['status'] === 'renewal_skipped' || shop_renewal_not_applied($now)) return stripe_verify_renewal_not_applied($now);
     $note = match ($res['status']) {
         'renewed'         => 'renewed',
-        'renewal_skipped' => 'renewal_not_applied',
         'issued'          => !empty($res['repaired']) ? 'completed' : '',
         default           => 'already_processed',
     };
