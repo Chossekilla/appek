@@ -107,3 +107,34 @@ html body #app[style*="display:none"],html body #app[style*="display: none"]{dis
 .odb-akce .odb-detail{width:100%;min-height:34px;padding:6px 8px;font-size:12.5px;margin:0;border-radius:999px;justify-content:center}
 @media (max-width:1700px){.odb-akce{grid-template-columns:repeat(2,76px)}}
 @media (min-width:1701px){.table td.odberatel-row-name{min-width:210px}}
+/* v3.0.658 — Faktury: karty v jedné mřížce na všech šířkách (user: „každá jiná, na různých displejích jinak") + volitelná tabulka */
+.fa-view-toggle{display:inline-flex;border:1px solid var(--border-2);border-radius:10px;overflow:hidden;background:var(--surface)}
+.fa-view-toggle button{border:0;background:transparent;padding:8px 12px;font:inherit;font-size:13px;font-weight:600;color:var(--text-2);cursor:pointer}
+.fa-view-toggle button.is-active{background:var(--primary);color:#fff}
+.card-block.fa-hidden-desktop{display:none!important}
+.card-block.fa-table-view{overflow-x:auto}
+@media(max-width:700px){.card-block.fa-table-view{display:none!important}.fa-view-toggle{display:none}}
+.fa-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:12px;align-items:stretch;margin-bottom:12px}
+.fa-grid.mobile-only-block{display:none}
+@media(max-width:700px){.fa-grid.mobile-only-block{display:grid}}
+.fa-card{display:flex;flex-direction:column;gap:6px;min-width:0;background:var(--surface);border:1px solid var(--border-2);border-radius:12px;padding:14px;cursor:pointer;transition:border-color .15s,box-shadow .15s}
+.fa-card:hover{border-color:var(--primary-border);box-shadow:0 4px 14px rgba(0,0,0,.06)}
+.fa-card.is-selected{border-color:var(--primary);box-shadow:0 0 0 2px var(--primary-light)}
+.fa-card-top{display:flex;align-items:center;gap:10px;min-width:0}
+.fa-card-check{display:inline-flex;flex:0 0 auto}
+.fa-card-check input{width:18px;height:18px;cursor:pointer;accent-color:var(--primary)}
+.fa-card-cislo{flex:1 1 auto;min-width:0;font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.fa-card-stav{flex:0 0 auto}
+.fa-card-odb{font-weight:600;font-size:14px;color:var(--text-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fa-card-misto{font-size:12px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:18px}
+.fa-card-meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:8px 0;margin-top:2px;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.fa-card-meta div{display:flex;flex-direction:column;min-width:0}
+.fa-card-meta span{font-size:11px;color:var(--text-3)}
+.fa-card-meta b{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.fa-card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:auto;padding-top:6px}
+.fa-card-actions{flex:0 0 auto}
+.fa-card-actions .recent-icons{display:flex!important;gap:6px!important;flex-wrap:nowrap}
+.fa-card-sum{display:flex;flex-direction:column;align-items:flex-end;min-width:0}
+.fa-card-sum span{font-size:11px;color:var(--text-3)}
+.fa-card-sum b{font-size:17px;font-weight:800;color:var(--primary-dark);white-space:nowrap;font-variant-numeric:tabular-nums}
+html.dark .fa-card-sum b,html.theme-dark .fa-card-sum b{color:var(--primary-border)}

@@ -329,6 +329,7 @@ window.upravitDodaciList = async function(id) {
 
 
 async function renderFaktury(filters = {}, opts = {}) {
+  const faView = (localStorage.getItem('appek_fa_view') === 'table') ? 'table' : 'cards'; // 🆕 v3.0.658
   // 🆕 v3.0.219 — paging (offset/limit + total), styl dle pagination_styl
   const append = !!opts.append;
   const pg = (state._fakPag ??= { items: [], total: 0, offset: 0, limit: 10, filters: {} });
@@ -369,6 +370,11 @@ async function renderFaktury(filters = {}, opts = {}) {
         <p class="page-sub">${pg.total} <span>faktur</span>${data.faktury.length < pg.total ? ` · <span>zobrazeno</span> ${data.faktury.length}` : ''}</p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <!-- 🆕 v3.0.658 — přepínač zobrazení: karty (výchozí, stejná mřížka na všech šířkách) / tabulka -->
+        <div class="fa-view-toggle" role="group" aria-label="Zobrazení faktur">
+          <button type="button" class="${faView === 'cards' ? 'is-active' : ''}" onclick="faSetView('cards')" title="Karty">▦ Karty</button>
+          <button type="button" class="${faView === 'table' ? 'is-active' : ''}" onclick="faSetView('table')" title="Tabulka">☰ Tabulka</button>
+        </div>
         <button class="btn-secondary" onclick="faBulkTiskNahore()" title="Vytiskni vybrané (nebo všechny zobrazené, pokud nic není zaškrtnuté)">🖨️ Tisk</button>
         <button class="btn-secondary" onclick="otevritExportFaktur()" title="Hromadný export (ISDOC / CSV)">📤 Export</button>
         <button class="btn-secondary" onclick="otevritImportFaktur()" title="Import ISDOC / ZIP (vytvoří ruční faktury)">📥 Import</button>
@@ -414,7 +420,7 @@ async function renderFaktury(filters = {}, opts = {}) {
       <button class="btn-secondary" onclick="applyFakturyFilters()">Filtrovat</button>
     </div>
 
-    <div class="card-block desktop-only-block wide-table-block">
+    <div class="card-block desktop-only-block${faView === 'table' ? ' fa-table-view' : ' fa-hidden-desktop'}">
       ${data.faktury.length === 0 ? emptyState({
         icon: '💰',
         title: 'Zatím žádné faktury',
@@ -475,32 +481,34 @@ async function renderFaktury(filters = {}, opts = {}) {
       </div>
     </div>
 
-    <!-- Mobile: kompaktní karty -->
-    <div class="mobile-only-block wide-table-block">
+    <!-- 🆕 v3.0.658 — karty faktur: jedna mřížka pro všechny šířky (mobil 1 sloupec, PC auto-fill), všechny karty stejná stavba a výška -->
+    <div class="${faView === 'cards' ? 'fa-grid' : 'fa-grid mobile-only-block'}">
       ${data.faktury.length === 0 ? '<div class="card-block"><div class="empty-state">Žádné faktury</div></div>' :
-        data.faktury.map((f) => `
-          <div class="faktura-card${(state._faSelected && state._faSelected.has(f.id)) ? ' is-selected' : ''}" onclick="openFakturaDetail(${f.id})">
-            <div class="faktura-card-head">
-              <label class="doc-card-check" onclick="event.stopPropagation()" title="Vybrat pro export / e-mail">
-                <input type="checkbox" ${(state._faSelected && state._faSelected.has(f.id)) ? 'checked' : ''} onchange="faToggleSelect(${f.id}, this.checked)" data-fa-check="${f.id}">
+        data.faktury.map((f) => {
+          const sel = state._faSelected && state._faSelected.has(f.id);
+          const misto = f.pobocky_nazvy ? `${f.pobocky_nazvy}${f.pobocka_adresa ? ' — ' + f.pobocka_adresa : ''}` : '';
+          return `
+          <div class="fa-card${sel ? ' is-selected' : ''}" onclick="openFakturaDetail(${f.id})">
+            <div class="fa-card-top">
+              <label class="fa-card-check" onclick="event.stopPropagation()" title="Vybrat pro export / e-mail">
+                <input type="checkbox" ${sel ? 'checked' : ''} onchange="faToggleSelect(${f.id}, this.checked)" data-fa-check="${f.id}">
               </label>
-              <div class="faktura-card-cislo">${esc(f.cislo)}${upravenoDot(f.obsah_upraveno)}</div>
-              ${stavUhradyBadge(f.stav_uhrady)}
+              <div class="fa-card-cislo">${esc(f.cislo)}${upravenoDot(f.obsah_upraveno)}</div>
+              <div class="fa-card-stav">${stavUhradyBadge(f.stav_uhrady)}</div>
             </div>
-            <div class="faktura-card-odb">${esc(f.odberatel_nazev)}</div>
-            ${f.pobocky_nazvy ? `<div class="faktura-card-misto">📍 ${esc(f.pobocky_nazvy)}${f.pobocka_adresa ? ' — ' + esc(f.pobocka_adresa) : ''}</div>` : ''}
-            <div class="faktura-card-foot">
-              <div class="faktura-card-datum">
-                <span>📅 ${fmtDate(f.datum_vystaveni)}</span>
-                <span>⏰ ${fmtDate(f.datum_splatnosti)}</span>
-                <span>📦 ${f.pocet_polozek || 0} pol.</span>
-              </div>
-              <!-- 🆕 v3.0.601 — stejné čtvercové ikony v řadě jako v přehledu (dashboard recentRowIcons) -->
-              <div class="faktura-card-actions" onclick="event.stopPropagation();">${recentRowIcons('fa', f)}</div>
+            <div class="fa-card-odb" title="${esc(f.odberatel_nazev || '')}">${esc(f.odberatel_nazev || '—')}</div>
+            <div class="fa-card-misto" title="${esc(misto)}">${misto ? '📍 ' + esc(misto) : '&nbsp;'}</div>
+            <div class="fa-card-meta">
+              <div><span>Vystaveno</span><b>${fmtDate(f.datum_vystaveni)}</b></div>
+              <div><span>Splatnost</span><b>${fmtDate(f.datum_splatnosti)}</b></div>
+              <div><span>Položky</span><b>${f.pocet_polozek || 0}</b></div>
             </div>
-            <div class="faktura-card-sum"><span class="faktura-card-sum-lbl">fakturováno</span><span class="faktura-card-castka">${fmtDocCelkem(f)}</span></div>
-          </div>
-        `).join('')
+            <div class="fa-card-foot">
+              <div class="fa-card-actions" onclick="event.stopPropagation();">${recentRowIcons('fa', f)}</div>
+              <div class="fa-card-sum"><span>fakturováno</span><b>${fmtDocCelkem(f)}</b></div>
+            </div>
+          </div>`;
+        }).join('')
       }
     </div>
 
@@ -508,6 +516,7 @@ async function renderFaktury(filters = {}, opts = {}) {
   `;
   pagSetupInfinite('fak', pg, 'faLoadMore'); // 🆕 v3.0.219
 }
+window.faSetView = function(v) { localStorage.setItem('appek_fa_view', v === 'table' ? 'table' : 'cards'); renderFaktury((state._fakPag && state._fakPag.filters) || {}); };
 window.faLoadMore = function() { renderFaktury(state._fakPag.filters, { append: true }); };
 window.faGoToPage = function(p) { renderFaktury(state._fakPag.filters, { offset: p * (state._fakPag.limit || 50) }); };
 
