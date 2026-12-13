@@ -694,6 +694,17 @@ async function _renderNastaveniInner() {
       </div>
     </div>
 
+    ${adminOnly(`
+    <!-- 🧭 v3.0.661 — MENU APLIKACE (jako Můj Foodtruck): schované sekce jen z menu, nic se nemaže -->
+    <div class="card-block" style="margin-top:14px">
+      <h3 style="margin-bottom:6px;">🧭 Menu aplikace</h3>
+      <p class="page-sub" style="margin-bottom:12px">
+        Nepoužíváte některé sekce? Schovejte je z menu — aplikace bude přehlednější. Nic se nesmaže,
+        data zůstanou a sekci můžete kdykoli zase zobrazit. Platí pro všechny uživatele a zařízení.
+      </p>
+      <button type="button" class="btn-secondary" onclick="menuUpravit()">✏️ Upravit menu</button>
+    </div>`)}
+
     <!-- 🆕 v3.0.139 — 2 sloupce: API | Chyby aplikace -->
     <div class="nastaveni-row" style="margin-top:14px">
     <!-- 🔌 API TOKENY pro účetní systémy -->

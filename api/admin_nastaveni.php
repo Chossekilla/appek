@@ -487,6 +487,8 @@ if ($method === 'PUT') {
         // 📧 v3.0.289 — SMTP odesílání
         'smtp_enabled', 'smtp_host', 'smtp_port', 'smtp_user', 'smtp_pass',
         'smtp_secure', 'smtp_from', 'smtp_from_name',
+        // 🧭 v3.0.661 — schované sekce menu (JSON pole data-page; jen super admin, není v provozních klíčích)
+        'menu_skryte',
     ];
 
     $applied = [];
@@ -510,6 +512,16 @@ if ($method === 'PUT') {
             if ($klic === 'firma_brand_color' && $hodnota !== '' && !preg_match('/^#[0-9A-Fa-f]{6}$/', $hodnota)) {
                 $ignored[] = $klic;
                 continue;
+            }
+            // 🧭 v3.0.661 — menu_skryte: jen platné klíče stránek, Přehled a Nastavení nikdy (ať jde menu vrátit)
+            if ($klic === 'menu_skryte') {
+                $arr = json_decode($hodnota, true);
+                $out = [];
+                foreach (is_array($arr) ? $arr : [] as $k) {
+                    $k = (string) $k;
+                    if (preg_match('/^[a-z][a-z0-9_]{1,39}$/', $k) && !in_array($k, ['dashboard', 'nastaveni'], true) && !in_array($k, $out, true)) $out[] = $k;
+                }
+                $hodnota = json_encode(array_slice($out, 0, 40));
             }
             $stmt->execute(['k' => $klic, 'v' => $hodnota, 'v2' => $hodnota]);
             $applied[] = $klic;
