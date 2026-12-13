@@ -14,6 +14,8 @@
  *     upozornění na nesedící částku jen jednou na objednávku a platbu (shop_payment_problem).
  *   • S2: total_kc ve VŠECH odpovědích „paid" (konverze Google Ads / GA4 v payment-done měly hodnotu 1 Kč).
  *   • S1: „paid" jen s vystavenou licencí (license_id) — jinak 'pending' a payment-done čeká dál.
+ * 🔒 v3.0.663 (F-1, kontrola 659): session, kterou odpojilo ruční „zaplaceno" (detached_payment_id), se u zaplacené
+ *   objednávky bez licence přijme (3.0.659 vracelo 409) a dokončení se nahlásí jako „zkontrolovat" (shop_detached_payment_report).
  *
  * Volající musí mít načtené vendor/_lib.php, vendor/_mail.php a vendor/_stripe.php (stripe_session_mismatch).
  */
@@ -94,7 +96,10 @@ function stripe_verify_handle(PDO $pdo, string $sessionId, string $orderNo, stri
     // session musí patřit objednávce: stripe_init ji uložil do payment_id. Výjimka: zaplacená BEZ licence
     //   (výpadek před 3.0.654) má v payment_id PaymentIntent → session se ověří podle odpovědi Stripe níže.
     $pid    = (string) ($order['payment_id'] ?? '');
-    $byPi   = !hash_equals($pid, $sessionId);
+    // 🔒 v3.0.663 (F-1, kontrola 659) — ruční „zaplaceno" session odpojilo (detached_payment_id) a licence ještě není: zákazník
+    //   se vrací z platby, kterou Stripe potvrdí až teď → ověřit a dokončit (3.0.659 vracelo 409, dokončil až webhook)
+    $detached = $status === 'paid' && shop_detached_attempt_match($order, $sessionId);
+    $byPi   = !hash_equals($pid, $sessionId) && !$detached;
     if ($byPi && !($status === 'paid' && str_starts_with($pid, 'pi_'))) {
         return [409, ['ok' => false, 'error' => 'unknown_session']];
     }
@@ -135,6 +140,14 @@ function stripe_verify_handle(PDO $pdo, string $sessionId, string $orderNo, stri
         return [500, ['ok' => false, 'error' => 'server_error']];
     }
     shop_fulfil_notify($pdo, $res, 'stripe_session_verify', 'shop_auto_paid_verify');
+    if ($detached && !empty($res['repaired']) && !hash_equals($pid, $payId)) {   // ≠ uložená platba (N2: pi už je v payment_id)
+        // F-1: zaplaceno ručně bez licence, platba k odpojené session ji teď dokončila → „zkontrolovat" (ne „vrátit?")
+        //   a PaymentIntent do payment_id (vrácení platby; webhook téže platby pak = „tatáž platba", bez dalšího upozornění)
+        $amt = isset($session['amount_total'])
+             ? number_format(((int) $session['amount_total']) / 100, 2, ',', ' ') . ' ' . strtoupper((string) ($session['currency'] ?? ''))
+             : 'částka neuvedena';
+        shop_detached_payment_report($pdo, $res['order'] ?? $order, $payId, $amt, 'Stripe', true, 'stripe_session_verify');
+    }
 
     $now = $res['order'] ?? null;
     if (!$now) { $rd->execute(['no' => $orderNo]); $now = $rd->fetch(PDO::FETCH_ASSOC) ?: $order; }

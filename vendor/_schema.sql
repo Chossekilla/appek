@@ -111,6 +111,14 @@ CREATE TABLE IF NOT EXISTS vendor_shop_orders (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     paid_at DATETIME NULL,
+    -- stavy plateb (v3.0.659/663; existujícím DB je přidá shop_order_flags_ensure_cols v api/_shop_pricing_lib.php).
+    --   NIKDY je neodvozovat z notes — poznámku píše i zákazník. _bin = id plateb se porovnávají přesně.
+    fulfil_failed_payment_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,  -- N2: platba přijata, vystavení selhalo
+    fulfil_failed_at DATETIME NULL,
+    payment_problem_ids TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,              -- platby k vyřešení (oddělené \n)
+    payment_problem_at DATETIME NULL,
+    renewal_skipped VARCHAR(16) NULL,                                                     -- zaplacená obnova se neprovedla (důvod)
+    detached_payment_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,      -- pokus o platbu odpojený ručním „zaplaceno"
     INDEX idx_status (payment_status),
     INDEX idx_email (customer_email),
     INDEX idx_created (created_at),

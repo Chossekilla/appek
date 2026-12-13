@@ -64,7 +64,7 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system', 
     $months = max(1, (int) ($order['rental_months'] ?? 1));
     // 🔒 v3.0.659 (F1) — sloupec renewal_skipped (zapisuje se v transakci níže) → migrace PŘED BEGIN (DDL = implicitní commit)
     if (!function_exists('shop_order_flags_ensure_cols')) require_once dirname(__DIR__) . '/api/_shop_pricing_lib.php';
-    shop_order_flags_ensure_cols($pdo);
+    $flags = shop_order_flags_ensure_cols($pdo);   // 🔒 v3.0.663 (F-2) — false = sloupec chybí a ALTER nejde (viz níže)
 
     $skip = null;
     $claimed = false;
@@ -104,9 +104,13 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system', 
         } else {
             // v3.0.650 — trvalá stopa u objednávky (vendor ji vidí v seznamu i detailu, i když e-mail neodejde)
             // 🔒 v3.0.659 (F1) — stav ve sloupci renewal_skipped (důvod); poznámka je jen čitelná kopie
-            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, renewal_skipped = :skip, notes = CONCAT_WS(:sep, NULLIF(notes, ''), :mark)$paidSql WHERE id = :oid")
-                ->execute(['lid' => $renewId, 'skip' => $skip, 'oid' => $order['id'], 'sep' => "\n",
-                           'mark' => VENDOR_RENEWAL_SKIP_MARK . ': ' . vendor_renewal_skip_text($skip) . '. Vyřešit platbu (vrátit).'] + $paidPar);
+            // 🔒 v3.0.663 (F-2) — sloupec chybí (ALTER selhal) → jen poznámka jako před 3.0.659 (jen zápis, nikdy čtení).
+            //   Dřív UPDATE spadl → rollback → Stripe 500 a opakování donekonečna; upozornění níže odejde i tak.
+            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid" . ($flags ? ', renewal_skipped = :skip' : '')
+                        . ", notes = CONCAT_WS(:sep, NULLIF(notes, ''), :mark)$paidSql WHERE id = :oid")
+                ->execute(['lid' => $renewId, 'oid' => $order['id'], 'sep' => "\n",
+                           'mark' => VENDOR_RENEWAL_SKIP_MARK . ': ' . vendor_renewal_skip_text($skip) . '. Vyřešit platbu (vrátit).']
+                          + ($flags ? ['skip' => $skip] : []) + $paidPar);
         }
         $pdo->commit();
     } catch (Throwable $e) {

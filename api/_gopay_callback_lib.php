@@ -16,6 +16,8 @@
  *     dřív tiché „OK · state=PAID" / „OK · already paid".
  *   • zrušená objednávka s licencí, znovu zaplacená → hlásí shop_fulfil_notify (N1, společné pro všechny brány).
  *   • selhání vystavení → poznámka „PLATBA PŘIJATA – LICENCE NEVYSTAVENA [id platby]" (shop_fulfil_failure, N2).
+ * 🔒 v3.0.663 (F-1, kontrola 659): id z gopay_init / portálu je SKUTEČNÁ platba. Když dorazí až po ručním „zaplaceno"
+ *   (pokus je v detached_payment_id), nejde o „platbu navíc (vrátit?)" → shop_detached_payment_report („zkontrolovat").
  *
  * Volající musí mít načtené vendor/_lib.php a vendor/_mail.php (vendor_audit, vendor_send_admin_alert, vendor_send_mail).
  */
@@ -67,6 +69,12 @@ function gopay_callback_handle(PDO $pdo, string $paymentId, array $status): arra
         //   🔔 v3.0.656 JINÁ platba = zákazník zaplatil znovu (druhá záložka, i přes Stripe / převodem) → vrátit.
         if ($before === 'refunded' || ($before === 'paid' && !empty($order['license_id']))) {
             if ($same) return [200, 'OK · already paid'];
+            // 🔒 v3.0.663 (F-1) — pokus, který odpojilo ruční „zaplaceno": nejspíš TÁŽ platba (potvrzení se zpozdilo) →
+            //   upozornění „zkontrolovat" místo „vrátit?" a platba zpět do payment_id (3.0.659 radilo vrátit jedinou platbu)
+            if ($before === 'paid' && shop_detached_attempt_match($order, $paymentId)) {
+                shop_detached_payment_report($pdo, $order, $paymentId, gopay_callback_amount_text($status), 'GoPay', false, 'gopay_callback');
+                return [200, 'OK · already paid · manual attempt reported'];
+            }
             shop_extra_payment_report($pdo, $order, $paymentId, gopay_callback_amount_text($status), 'GoPay',
                                       $before === 'refunded' ? 'refunded' : 'paid', 'gopay_callback');
             return [200, 'OK · already paid · other payment reported'];
@@ -100,13 +108,22 @@ function gopay_callback_handle(PDO $pdo, string $paymentId, array $status): arra
             // souběh: objednávku mezitím vyřídila jiná cesta — téže platby = OK, JINÉ = vrátit
             $now = $res['order'] ?? null;
             if ($now && !hash_equals((string) ($now['payment_id'] ?? ''), $paymentId)) {
-                shop_extra_payment_report($pdo, $now, $paymentId, gopay_callback_amount_text($status), 'GoPay',
-                                          ($now['payment_status'] ?? '') === 'refunded' ? 'refunded' : 'paid', 'gopay_callback');
+                if (($now['payment_status'] ?? '') === 'paid' && shop_detached_attempt_match($now, $paymentId)) {   // F-1
+                    shop_detached_payment_report($pdo, $now, $paymentId, gopay_callback_amount_text($status), 'GoPay', false, 'gopay_callback');
+                } else {
+                    shop_extra_payment_report($pdo, $now, $paymentId, gopay_callback_amount_text($status), 'GoPay',
+                                              ($now['payment_status'] ?? '') === 'refunded' ? 'refunded' : 'paid', 'gopay_callback');
+                }
             }
         } elseif (!$same && $before === 'paid' && !empty($res['repaired'])) {
-            // zaplacená jinak (převod / Stripe), licence chyběla → teď dokončená; zaplatil-li zákazník dvakrát, jednu vrátit
-            shop_extra_payment_report($pdo, $res['order'] ?? $order, $paymentId, gopay_callback_amount_text($status), 'GoPay',
-                                      'repaired', 'gopay_callback');
+            if (shop_detached_attempt_match($order, $paymentId)) {
+                // F-1: zaplaceno ručně, licence chyběla, teď dorazila platba k odpojenému pokusu → „zkontrolovat" + platba do payment_id
+                shop_detached_payment_report($pdo, $res['order'] ?? $order, $paymentId, gopay_callback_amount_text($status), 'GoPay', true, 'gopay_callback');
+            } else {
+                // zaplacená jinak (převod / Stripe), licence chyběla → teď dokončená; zaplatil-li zákazník dvakrát, jednu vrátit
+                shop_extra_payment_report($pdo, $res['order'] ?? $order, $paymentId, gopay_callback_amount_text($status), 'GoPay',
+                                          'repaired', 'gopay_callback');
+            }
         }
         return [200, match ($res['status']) {
             'issued'          => 'OK · paid · license generated',

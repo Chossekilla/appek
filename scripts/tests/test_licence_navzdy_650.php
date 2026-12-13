@@ -27,6 +27,11 @@
  *      vykresleno přes vendor/shop.php), F2 ruční „zaplaceno" zahodí pokus o platbu, F3 „Zrušit" jen čekající /
  *      neúspěšnou, NF1 tatáž platba = no-op, GoPay jiný stav nepřepíše payment_id u objednávky s licencí, migrace
  *      sloupců na čisté DB (tabulka z vendor/_schema.sql), hledání ve vendoru s EMULATE_PREPARES=false
+ *   M) v3.0.663 (kontrola 659): F-1 ruční „zaplaceno" pokus o platbu odpojí (detached_payment_id) → pozdní potvrzení
+ *      téhož pokusu = „zkontrolovat" + platba zpět v payment_id (GoPay koupě i obnova z portálu, Stripe webhook,
+ *      ověření po návratu; N2 bez falešného upozornění), JINÁ platba dál „platba navíc"; F-2 starší DB bez práva
+ *      ALTER (podvržené PDO) → zápis jen do poznámky, 200 místo 500, upozornění jednou; F-4 záznam systému jen
+ *      potvrzený sloupcem (sekce L); F-5 sloupce rovnou ve vendor/_schema.sql (sekce L 1)
  *
  * Pracuje ve SCRATCH databázi appek_t650 (tabulky zkopírované z lokální vendor DB) — lokální vendor
  * data ani produkci nemění. E-maily jsou podvržené (nic se neodesílá), GA4 taky, Stripe se nevolá
@@ -1369,7 +1374,7 @@ function l_vendor(array $get, array $post = []): string {
 $N2BOX = 'Platba přijata – licence nevystavena.</strong>';   // červený box v detailu (vendor/shop.php)
 $hasForm = fn(string $html, string $action) => str_contains($html, 'name="action" value="' . $action . '"');
 
-// ── 1) migrace na ČISTÉ DB: tabulky přesně ze vendor/_schema.sql (bez runtime sloupců) ──
+// ── 1) čistá instalace (tabulky přesně ze vendor/_schema.sql) + migrace starší DB bez sloupců stavů plateb ──
 $CLEAN = 'appek_t659_clean';
 $srv->exec("DROP DATABASE IF EXISTS `$CLEAN`");
 $srv->exec("CREATE DATABASE `$CLEAN` CHARACTER SET utf8mb4");
@@ -1385,20 +1390,28 @@ foreach (['vendor_shop_orders', 'vendor_licenses', 'vendor_audit_log'] as $t) {
 $cleanPdo = fn() => new PDO('mysql:host=' . VENDOR_DB_HOST . ";dbname=$CLEAN;charset=utf8mb4", VENDOR_DB_USER, VENDOR_DB_PASS,
     [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
 $pc = $cleanPdo();
-$flagCols  = ['fulfil_failed_payment_id', 'fulfil_failed_at', 'payment_problem_ids', 'payment_problem_at', 'renewal_skipped'];
+$flagCols  = ['fulfil_failed_payment_id', 'fulfil_failed_at', 'payment_problem_ids', 'payment_problem_at', 'renewal_skipped', 'detached_payment_id'];
+$binIdCols = ['fulfil_failed_payment_id', 'payment_problem_ids', 'detached_payment_id'];
 $cleanCols = fn() => $pc->query("SHOW COLUMNS FROM vendor_shop_orders")->fetchAll(PDO::FETCH_COLUMN);
-ok($cleanCols() && !array_intersect($flagCols, $cleanCols()), 'čistá DB: tabulka ze _schema.sql nové sloupce nemá');
-$pc->beginTransaction();
-$pc->exec("INSERT INTO vendor_shop_orders (order_no, customer_name, customer_email) VALUES ('T659-TX', 'T', 't659@example.invalid')");
-shop_order_flags_ensure_cols($pc);
-$pc->rollBack();
-ok((int) $pc->query("SELECT COUNT(*) FROM vendor_shop_orders")->fetchColumn() === 0 && !array_intersect($flagCols, $cleanCols()),
-   'čistá DB: migrace uvnitř transakce nic neudělá a transakci necommitne (rollback vrátil i INSERT)');
-shop_order_flags_ensure_cols($pc);
-ok(!array_diff($flagCols, $cleanCols()), 'čistá DB: migrace mimo transakci přidá všech 5 sloupců');
+$binCols   = fn() => $pc->query("SHOW FULL COLUMNS FROM vendor_shop_orders WHERE Collation = 'utf8mb4_bin'")->fetchAll(PDO::FETCH_COLUMN);
+ok(!array_diff($flagCols, $cleanCols()) && array_keys(SHOP_ORDER_FLAG_COLS) === $flagCols,
+   'F-5: čistá instalace (vendor/_schema.sql) má všech 6 sloupců stavů plateb rovnou (3.0.659 je přidávala až runtime migrace)');
+ok(!array_diff($binIdCols, $binCols()), 'F-5: id plateb v čisté instalaci s utf8mb4_bin (přesné porovnání)');
+ok(shop_order_flags_ensure_cols($pc) === true, 'F-5: migrace na čisté instalaci nic nepřidává, vrátí true');
+// starší instalace (před 3.0.659 / 3.0.663): sloupce odebrat → migrace je musí přidat
+$pc->exec('ALTER TABLE vendor_shop_orders ' . implode(', ', array_map(fn($c) => "DROP COLUMN $c", $flagCols)));
+ok($cleanCols() && !array_intersect($flagCols, $cleanCols()), 'starší DB (sloupce odebrané): sloupce stavů plateb nemá');
+$pcL = $cleanPdo();   // nové spojení — výsledek migrace se pamatuje na spojení
+$pcL->beginTransaction();
+$pcL->exec("INSERT INTO vendor_shop_orders (order_no, customer_name, customer_email) VALUES ('T659-TX', 'T', 't659@example.invalid')");
+$inTx = shop_order_flags_ensure_cols($pcL);
+$pcL->rollBack();
+ok($inTx === false && (int) $pc->query("SELECT COUNT(*) FROM vendor_shop_orders")->fetchColumn() === 0 && !array_intersect($flagCols, $cleanCols()),
+   'starší DB: migrace uvnitř transakce nic neudělá, vrátí false a transakci necommitne (rollback vrátil i INSERT)');
+ok(shop_order_flags_ensure_cols($pcL) === true && !array_diff($flagCols, $cleanCols()) && !array_diff($binIdCols, $binCols()),
+   'starší DB: migrace mimo transakci přidá všech 6 sloupců (id plateb utf8mb4_bin) a vrátí true');
 $pc2 = $cleanPdo();
-shop_order_flags_ensure_cols($pc2);
-ok(count(array_intersect($cleanCols(), $flagCols)) === 5, 'čistá DB: druhá migrace (nové spojení) je no-op');
+ok(shop_order_flags_ensure_cols($pc2) === true && count(array_intersect($cleanCols(), $flagCols)) === 6, 'starší DB: druhá migrace (nové spojení) je no-op');
 $pc->exec("INSERT INTO vendor_shop_orders (order_no, customer_name, customer_email, total_kc, payment_method, payment_status, payment_id, notes)
            VALUES ('T659-CLEAN-1', 'T', 't659@example.invalid', 15980, 'card', 'pending', '3111111111', 'Zákazník píše')");
 $cid  = (int) $pc->lastInsertId();
@@ -1427,6 +1440,8 @@ ok(!shop_fulfil_failed_open($OSp) && shop_fulfil_failed_payment_id($OSp) === nul
 $hSp = l_vendor(['detail' => (string) $oSp['id']]);
 ok(str_contains($hSp, $oSp['order_no']) && !str_contains($hSp, $N2BOX) && !$hasForm($hSp, 'mark_paid') && !$hasForm($hSp, 'generate_license'),
    'F1: detail zrušené objednávky s podvrženou značkou → žádný červený box, žádné „Označit jako zaplaceno" (dřív obojí)');
+ok(str_contains($hSp, 'Poznámka zákazníka') && str_contains($hSp, SHOP_FULFIL_FAILED_MARK . " [$spoofPi]") && !str_contains($hSp, 'Záznamy systému'),
+   'F-4: značka N2 (i s ⚠) bez stavu ve sloupci → v detailu jako „Poznámka zákazníka", ne „Záznamy systému" (3.0.659 ji ukázal jako záznam systému)');
 ok(shop_mark_paid_manual($pdo, $OSp) === null && orow($pdo, $oSp['id'])['payment_id'] === null,
    'F1: i kdyby „zaplaceno" označil ručně, id platby od zákazníka se neuloží');
 // skutečná cesta útoku od 3.0.659: poznámka z checkoutu projde shop_customer_note (jako api/shop_buy.php)
@@ -1473,38 +1488,66 @@ vendor_apply_renewal($pdo, orow($pdo, $oRs['id']), 'test');
 $ORs = orow($pdo, $oRs['id']);
 ok($ORs['renewal_skipped'] === 'perpetual' && shop_renewal_not_applied($ORs) && str_contains(l_vendor(['q' => $oRs['order_no']]), 'vyřešit platbu</span>')
    && !str_contains(l_vendor(['q' => $oRn['order_no']]), 'vyřešit platbu</span>'), 'F1: skutečné přeskočení → renewal_skipped=perpetual + odznak; podvrh odznak nemá');
+$hRn = l_vendor(['detail' => (string) $oRn['id']]);
+$hRs = l_vendor(['detail' => (string) $oRs['id']]);
+ok(str_contains($hRn, 'Poznámka zákazníka') && !str_contains($hRn, 'Záznamy systému')
+   && str_contains($hRs, 'Záznamy systému') && str_contains($hRs, VENDOR_RENEWAL_SKIP_MARK . ': ') && !str_contains($hRs, 'Poznámka zákazníka'),
+   'F-4: „PRODLOUŽENÍ NEPROVEDENO" u provedené obnovy = text zákazníka; skutečné přeskočení (renewal_skipped) = záznam systému');
 // poznámka zákazníka z checkoutu: bez ⚠ a řídicích znaků → nikdy nevypadá jako záznam systému
 $cn = shop_customer_note("⚠️ PLATBA PŘIJATA – LICENCE NEVYSTAVENA [pi_x]\r\n\u{202E}Fa\u{200B}ktura");
 ok($cn === "PLATBA PŘIJATA – LICENCE NEVYSTAVENA [pi_x]\nFaktura" && shop_notes_split($cn)['system'] === [] && shop_notes_split($cn)['customer'] === $cn,
    'F1: shop_customer_note vypustí ⚠ i neviditelné znaky → text zůstane „Poznámka zákazníka"');
 ok(shop_customer_note('   ') === null && shop_customer_note(null) === null && shop_customer_note(['x']) === null
    && mb_strlen((string) shop_customer_note(str_repeat('á', 3000))) === 2000, 'F1: prázdná / ne-text → null, max. 2000 znaků');
-$sp = shop_notes_split("Text zákazníka\n" . SHOP_PAYMENT_PROBLEM_MARK . " [pi_1] 1. 1. 2027: x\n" . VENDOR_RENEWAL_SKIP_MARK . ': y');
-ok($sp['customer'] === 'Text zákazníka' && count($sp['system']) === 2, 'F1: shop_notes_split oddělí záznamy systému od textu zákazníka');
+$spTxt = "Text zákazníka\n" . SHOP_PAYMENT_PROBLEM_MARK . " [pi_1] 1. 1. 2027: x\n" . VENDOR_RENEWAL_SKIP_MARK . ': y';
+$sp  = shop_notes_split($spTxt, ['payment_problem_at' => '2027-01-01 00:00:00', 'renewal_skipped' => 'perpetual']);
+$sp1 = shop_notes_split($spTxt, ['payment_problem_at' => '2027-01-01 00:00:00', 'renewal_skipped' => null, 'fulfil_failed_at' => null]);
+$sp0 = shop_notes_split($spTxt);
+ok($sp['customer'] === 'Text zákazníka' && count($sp['system']) === 2, 'F1: shop_notes_split oddělí záznamy systému (potvrzené sloupcem) od textu zákazníka');
+ok(count($sp1['system']) === 1 && str_starts_with($sp1['system'][0], SHOP_PAYMENT_PROBLEM_MARK) && str_contains($sp1['customer'], VENDOR_RENEWAL_SKIP_MARK)
+   && $sp0['system'] === [] && $sp0['customer'] === $spTxt, 'F-4: značka bez potvrzení sloupcem (nebo bez objednávky) → text zákazníka');
 
-// ── 3) F2: ruční „zaplaceno" zahodí pokus o platbu → pozdější platba k tomu pokusu se nahlásí ──
+// ── 3) F2 + F-1 (v3.0.663): ruční „zaplaceno" odpojí pokus o platbu (detached_payment_id) → pozdní potvrzení TÉHOŽ pokusu
+//       = „zkontrolovat" (3.0.659: „platba navíc (vrátit?)" i k jediné platbě), JINÁ platba = dál „platba navíc" ──
+$PODP = 'Pokus o platbu z doby před ručním označením: <code>';   // řádek v detailu (vendor/shop.php)
 $gA  = k_gid();
-$oF2 = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $gA]);   // zákazník otevřel GoPay (pokus uložen předem), zaplatil převodem
+$oF2 = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $gA]);   // gopay_init uložil SKUTEČNOU platbu, notifikace se zdržela
 l_vendor([], ['action' => 'mark_paid', 'id' => (string) $oF2['id']]);   // vendor: „Označit jako zaplaceno"
 $OF2 = orow($pdo, $oF2['id']);
-ok($OF2['payment_status'] === 'paid' && $OF2['payment_id'] === null && $audits('shop_mark_paid', '%' . $oF2['order_no'] . " · pokus o platbu $gA odpojen%") === 1,
-   'F2: vendor „Označit jako zaplaceno" → payment_id NULL, pokus zapsaný v auditu');
+ok($OF2['payment_status'] === 'paid' && $OF2['payment_id'] === null && $OF2['detached_payment_id'] === $gA
+   && $audits('shop_mark_paid', '%' . $oF2['order_no'] . " · pokus o platbu $gA odpojen%") === 1,
+   'F2/F-1: vendor „Označit jako zaplaceno" → payment_id NULL, pokus v detached_payment_id (3.0.659 ho zahodil) + v auditu');
+ok(str_contains(l_vendor(['detail' => (string) $oF2['id']]), $PODP . $gA . '</code>'), 'F-1: detail ukáže odpojený pokus o platbu');
 shop_fulfil_order($pdo, (int) $oF2['id'], null, 'Auto-generated z objednávky ' . $oF2['order_no'], 'vendor-test');   // „Vygenerovat licenci"
 $GLOBALS['MAILS'] = [];
-[$c1, $t1] = gopay_callback_handle($pdo, $gA, k_gp($oF2['order_no'], 15980));
+[$c1, $t1] = gopay_callback_handle($pdo, $gA, k_gp($oF2['order_no'], 15980));   // pozdní notifikace TÉ JEDINÉ platby
 [$c2, $t2] = gopay_callback_handle($pdo, $gA, k_gp($oF2['order_no'], 15980));
-$al = $mails('ADMIN-ALERT');
-ok([$c1, $t1] === [200, 'OK · already paid · other payment reported'] && $t2 === $t1 && count($al) === 1
-   && str_contains($al[0]['text'], 'zaplaceno ručně') && str_contains($al[0]['text'], $gA),
-   "F2: GoPay pak zaplatí starý pokus → nahlášeno jednou jako platba navíc (dřív „tatáž platba\" = ticho; je $t1)");
+$al  = $mails('ADMIN-ALERT');
+$OF2 = orow($pdo, $oF2['id']);
+ok([$c1, $t1, $c2, $t2] === [200, 'OK · already paid · manual attempt reported', 200, 'OK · already paid'] && count($al) === 1
+   && str_contains($al[0]['subj'], 'platba k ručně zaplacené objednávce') && str_contains($al[0]['subj'], '(zkontrolovat)')
+   && !str_contains($al[0]['subj'], 'vrátit?') && str_contains($al[0]['text'], 'nic nevracej') && str_contains($al[0]['text'], $gA),
+   "F-1: GoPay pozdě potvrdí odpojený pokus → jedno upozornění „zkontrolovat\", ne „platba navíc (vrátit?)\"; opakování tiše (je $t1 / $t2)");
+ok($OF2['payment_id'] === $gA && $OF2['detached_payment_id'] === null && $OF2['payment_status'] === 'paid' && !empty($OF2['payment_problem_at'])
+   && !str_contains(l_vendor(['detail' => (string) $oF2['id']]), $PODP),
+   'F-1: platba zpět v payment_id (payment_refund ji najde — dřív no_payment_id), pokus vyřešen, odznak k vyřešení zůstává');
 $gB   = k_gid();
 $oF2b = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $gB]);
 shop_mark_paid_manual($pdo, orow($pdo, $oF2b['id']));                   // zaplaceno ručně, licenci ještě nevygeneroval
 $GLOBALS['MAILS'] = [];
 [, $t] = gopay_callback_handle($pdo, $gB, k_gp($oF2b['order_no'], 15980));
+$al   = $mails('ADMIN-ALERT');
+$OF2b = orow($pdo, $oF2b['id']);
+ok($t === 'OK · paid · license generated' && count($al) === 1 && str_contains($al[0]['subj'], '(zkontrolovat)') && str_contains($al[0]['text'], 'teď se tím dokončila')
+   && !str_contains($al[0]['text'], 'už byla zaplacená jinak') && $OF2b['payment_id'] === $gB && (int) $OF2b['license_id'] > 0,
+   "F-1: zaplaceno ručně bez licence + pozdní platba odpojeného pokusu → dokončeno, „zkontrolovat\" (ne „zaplatil dvakrát?\"), platba uložena (je $t)");
+[, $t] = gopay_callback_handle($pdo, $gB, k_gp($oF2b['order_no'], 15980));
+ok($t === 'OK · already paid' && count($mails('ADMIN-ALERT')) === 1, "F-1: další notifikace téže platby → tiše (je $t)");
+$gC = k_gid();   // JINÁ platba (ne odpojený pokus) → pořád platba navíc
+[, $t] = gopay_callback_handle($pdo, $gC, k_gp($oF2b['order_no'], 15980));
 $al = $mails('ADMIN-ALERT');
-ok($t === 'OK · paid · license generated' && count($al) === 1 && str_contains($al[0]['text'], 'už byla zaplacená jinak'),
-   "F2: zaplaceno ručně bez licence + platba ke starému pokusu → dokončeno a nahlášeno „zaplatil dvakrát?\" (je $t)");
+ok($t === 'OK · already paid · other payment reported' && count($al) === 2 && str_contains($al[1]['subj'], 'platba navíc') && str_contains($al[1]['text'], $gC),
+   "F-1: JINÁ platba po ručním „zaplaceno\" se dál hlásí jako platba navíc (vrátit?) (je $t)");
 
 // ── 4) F3: „Zrušit" jen u čekající / neúspěšné ──
 $oF3 = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_status' => 'paid', 'payment_id' => j_pi()]);
@@ -1568,6 +1611,231 @@ ok(str_contains($vsSrc, 'shop_cancel_manual($pdo, $order)') && !str_contains($vs
    && str_contains(file_get_contents($repo . '/api/shop_buy.php'), "'notes' => shop_customer_note("), 'zdroj: „Zrušit" přes shop_cancel_manual, poznámka z checkoutu přes shop_customer_note');
 ok(str_contains($rnSrc, 'renewal_skipped = :skip') && strpos($rnSrc, 'shop_order_flags_ensure_cols($pdo)') < strpos($rnSrc, '$pdo->beginTransaction()'),
    'zdroj: vendor_apply_renewal zapisuje renewal_skipped a migruje PŘED BEGIN');
+
+// ═════ M) v3.0.663 — opravy po nezávislé kontrole v3.0.659 ═════
+section('M) v3.0.663: F-1 odpojený pokus (obnova z portálu, Stripe webhook i ověření, N2) · F-2 starší DB bez práva ALTER');
+
+// ── 1) F-1: obnova z my.appek.cz kartou (GoPay) zaplacená ručně → pozdní platba neprodlouží podruhé ──
+$mLic = mklic($pdo, ['expires_at' => date('Y-m-d', strtotime('+20 days')), 'rental' => 1]);
+$mG   = k_gid();
+$mRen = mkorder($pdo, ['order_no' => k_no('REN'), 'tier' => 'renewal', 'renew_license_id' => $mLic, 'rental_months' => 12, 'total_kc' => 3490,
+                       'payment_id' => $mG]);                                // my_pay_card uložil skutečnou GoPay platbu
+shop_mark_paid_manual($pdo, orow($pdo, $mRen['id']));                        // vendor: „Označit jako zaplaceno" …
+$mRes = vendor_apply_renewal($pdo, orow($pdo, $mRen['id']), 'vendor-test');  // … a prodloužení hned (jako vendor/shop.php)
+$mExp = lic($pdo, $mLic)['expires_at'];
+$GLOBALS['MAILS'] = [];
+[, $t1] = gopay_callback_handle($pdo, $mG, k_gp($mRen['order_no'], 3490));
+[, $t2] = gopay_callback_handle($pdo, $mG, k_gp($mRen['order_no'], 3490));
+$al   = $mails('ADMIN-ALERT');
+$MREN = orow($pdo, $mRen['id']);
+ok(!empty($mRes['months']) && $t1 === 'OK · already paid · manual attempt reported' && $t2 === 'OK · already paid' && count($al) === 1
+   && str_contains($al[0]['subj'], '(zkontrolovat)') && lic($pdo, $mLic)['expires_at'] === $mExp && $MREN['payment_id'] === $mG,
+   "F-1: obnova z portálu (GoPay) zaplacená ručně → pozdní platba = „zkontrolovat\" jednou, neprodlouží podruhé, platba uložena (je $t1 / $t2)");
+
+// ── 2) F-1: Stripe — session uložená stripe_init, odpojená ručním „zaplaceno", pak ji Stripe potvrdí ──
+$mCs  = j_cs();
+$mOrd = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $mCs]);
+shop_mark_paid_manual($pdo, orow($pdo, $mOrd['id']));
+shop_fulfil_order($pdo, (int) $mOrd['id'], null, 'Auto-generated z objednávky ' . $mOrd['order_no'], 'vendor-test');
+$GLOBALS['MAILS'] = [];
+$mEv = cs_event('checkout.session.completed', ['id' => $mCs, 'client_reference_id' => $mOrd['order_no'], 'amount_total' => 1598000]);
+$mPi = $mEv['data']['object']['payment_intent'];
+[$c1, $b1] = wh_send($mEv);
+[$c2, $b2] = wh_send($mEv);
+[$c3, $b3] = wh_send(pi_event($mOrd['order_no'], 1598000, ['id' => $mPi]));
+$al   = $mails('ADMIN-ALERT');
+$MORD = orow($pdo, $mOrd['id']);
+ok([$c1, $b1, $c2, $b2, $c3, $b3] === [200, 'already paid · manual attempt reported', 200, 'already paid', 200, 'already paid'] && count($al) === 1
+   && str_contains($al[0]['subj'], '(zkontrolovat)') && str_contains($al[0]['text'], 'Stripe') && str_contains($al[0]['text'], '15 980,00 CZK')
+   && $MORD['payment_id'] === $mPi && $MORD['detached_payment_id'] === null,
+   "F-1: Stripe — odpojená session → „zkontrolovat\" jednou, PaymentIntent uložen; další události téže platby tiše (je $b1 / $b2 / $b3)");
+$mCsR  = j_cs();   // zaplaceno ručně, licence ještě ne → webhook odpojené session licenci dokončí
+$mOrdR = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $mCsR]);
+shop_mark_paid_manual($pdo, orow($pdo, $mOrdR['id']));
+$GLOBALS['MAILS'] = [];
+$mEvR = cs_event('checkout.session.completed', ['id' => $mCsR, 'client_reference_id' => $mOrdR['order_no'], 'amount_total' => 1598000]);
+[$c1, $b1] = wh_send($mEvR);
+$al    = $mails('ADMIN-ALERT');
+$MORDR = orow($pdo, $mOrdR['id']);
+ok([$c1, $b1] === [200, 'OK · completed (order was paid without licence)'] && count($al) === 1 && str_contains($al[0]['text'], 'teď se tím dokončila')
+   && !str_contains($al[0]['text'], 'už byla zaplacená jinak') && (int) $MORDR['license_id'] > 0 && $MORDR['payment_id'] === $mEvR['data']['object']['payment_intent'],
+   "F-1: Stripe — zaplaceno ručně bez licence + webhook odpojené session → dokončeno, „zkontrolovat\" (ne „zaplatil dvakrát?\"), platba uložena (je $b1)");
+
+// ── 3) F-1: ověření po návratu se session odpojenou ručním „zaplaceno" (3.0.659: 409 unknown_session) ──
+$mCsV  = j_cs();
+$mOrdV = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $mCsV]);
+shop_mark_paid_manual($pdo, orow($pdo, $mOrdV['id']));                      // zaplaceno ručně, licence ještě není
+$GLOBALS['MAILS'] = [];
+$mSess = j_session($mCsV, $mOrdV['order_no'], 1598000);
+[$code, $out] = j_verify($mCsV, $mOrdV['order_no'], $mSess);
+$al    = $mails('ADMIN-ALERT');
+$MORDV = orow($pdo, $mOrdV['id']);
+ok($code === 200 && ($out['status'] ?? '') === 'paid' && ($out['note'] ?? '') === 'completed' && (int) $MORDV['license_id'] > 0
+   && $MORDV['payment_id'] === $mSess['payment_intent'] && $MORDV['detached_payment_id'] === null
+   && count($al) === 1 && str_contains($al[0]['text'], 'teď se tím dokončila') && str_contains($al[0]['text'], '15 980,00 CZK'),
+   "F-1: ověření po návratu s odpojenou session → dokončeno (3.0.659: 409), „zkontrolovat\", PaymentIntent uložen (je $code)");
+[$c1, $b1] = wh_send(cs_event('checkout.session.completed', ['id' => $mCsV, 'client_reference_id' => $mOrdV['order_no'],
+                                                            'amount_total' => 1598000, 'payment_intent' => $mSess['payment_intent']]));
+ok([$c1, $b1] === [200, 'already paid'] && count($mails('ADMIN-ALERT')) === 1, "F-1: webhook téže platby po ověření → tiše (je $b1)");
+$mOrdX = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => j_cs()]);
+shop_mark_paid_manual($pdo, orow($pdo, $mOrdX['id']));
+$mCsX = j_cs();
+[$code, $out] = j_verify($mCsX, $mOrdX['order_no'], j_session($mCsX, $mOrdX['order_no'], 1598000));
+ok($code === 409 && $out === ['ok' => false, 'error' => 'unknown_session'] && orow($pdo, $mOrdX['id'])['license_id'] === null,
+   'F-1: cizí session k ručně zaplacené objednávce → 409 (přijme se jen odpojený pokus)');
+
+// ── 4) F-1: N2 + ruční „zaplaceno" — session TÉŽE platby (pi už je uložená) → dokončit bez upozornění ──
+$mCsN  = j_cs();
+$mPiN  = j_pi();
+$mOrdN = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $mCsN]);
+shop_fulfil_failure($pdo, orow($pdo, $mOrdN['id']), 'stripe_webhook', new RuntimeException('T663 výpadek'), $mPiN);   // Stripe potvrdil, vystavení spadlo
+$mPaid = shop_mark_paid_manual($pdo, orow($pdo, $mOrdN['id']));
+ok($mPaid === $mPiN && orow($pdo, $mOrdN['id'])['detached_payment_id'] === $mCsN, 'N2 + ruční „zaplaceno": platba ze sloupce do payment_id, session odpojená');
+$GLOBALS['MAILS'] = [];
+[$code, $out] = j_verify($mCsN, $mOrdN['order_no'], j_session($mCsN, $mOrdN['order_no'], 1598000, ['payment_intent' => $mPiN]));
+ok($code === 200 && ($out['note'] ?? '') === 'completed' && !$mails('ADMIN-ALERT') && (int) orow($pdo, $mOrdN['id'])['license_id'] > 0,
+   "F-1: N2 — ověření po návratu se session TÉŽE platby → dokončeno bez upozornění (je $code)");
+
+// ── 4b) F-1 při souběhu: licenci mezitím vystavil vendor („Vygenerovat licenci") → větev „done" pozná odpojený pokus ──
+final class T663HookPDO extends PDO {
+    public static ?Closure $onLock = null;   // spustí se jednou těsně před zamčením řádku (SELECT … FOR UPDATE v shop_fulfil_order)
+    public function prepare(string $query, array $options = []): PDOStatement|false {
+        if (self::$onLock && str_contains($query, 'FOR UPDATE')) { $f = self::$onLock; self::$onLock = null; $f(); }
+        return parent::prepare($query, $options);
+    }
+}
+$hp = new T663HookPDO('mysql:host=' . VENDOR_DB_HOST . ";dbname=$SCR;charset=utf8mb4", VENDOR_DB_USER, VENDOR_DB_PASS,
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
+$vendorGen = fn(array $o) => function () use ($pdo, $o) {   // „jiný požadavek": vendor vystaví licenci druhým spojením
+    shop_fulfil_order($pdo, (int) $o['id'], null, 'Auto-generated z objednávky ' . $o['order_no'], 'vendor-test');
+};
+$hG   = k_gid();
+$hOrd = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $hG]);
+shop_mark_paid_manual($pdo, orow($pdo, $hOrd['id']));                       // zaplaceno ručně, licence ještě ne
+T663HookPDO::$onLock = $vendorGen($hOrd);
+$GLOBALS['MAILS'] = [];
+[, $th] = gopay_callback_handle($hp, $hG, k_gp($hOrd['order_no'], 15980));
+$al = $mails('ADMIN-ALERT');
+ok(T663HookPDO::$onLock === null && $th === 'OK · already paid' && count($al) === 1 && str_contains($al[0]['subj'], '(zkontrolovat)')
+   && orow($pdo, $hOrd['id'])['payment_id'] === $hG && $licsFor($hOrd['order_no']) === 1,
+   "F-1: souběh (GoPay) — licenci mezitím vystavil vendor → „zkontrolovat\", ne „platba navíc\"; licence jedna (je $th)");
+$hCs   = j_cs();
+$hOrdS = mkorder($pdo, ['order_no' => k_no('ORD'), 'payment_id' => $hCs]);
+shop_mark_paid_manual($pdo, orow($pdo, $hOrdS['id']));
+T663HookPDO::$onLock = $vendorGen($hOrdS);
+$GLOBALS['MAILS'] = [];
+$hEv  = cs_event('checkout.session.completed', ['id' => $hCs, 'client_reference_id' => $hOrdS['order_no'], 'amount_total' => 1598000]);
+$hPay = json_encode($hEv, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+[, $bh] = stripe_webhook_handle($hp, $hPay, wh_sign($hPay, $WHSEC));
+$al = $mails('ADMIN-ALERT');
+ok(T663HookPDO::$onLock === null && $bh === 'already paid' && count($al) === 1 && str_contains($al[0]['subj'], '(zkontrolovat)')
+   && orow($pdo, $hOrdS['id'])['payment_id'] === $hEv['data']['object']['payment_intent'] && $licsFor($hOrdS['order_no']) === 1,
+   "F-1: souběh (Stripe) — licenci mezitím vystavil vendor → „zkontrolovat\", PaymentIntent uložen; licence jedna (je $bh)");
+
+// ── 5) F-2: starší DB bez sloupců stavů plateb a bez práva ALTER (PDO, kterému ALTER selže jako na hostingu bez práv) ──
+final class T663NoAlterPDO extends PDO {
+    public static int $alters = 0;   // kolikrát se ALTER zkusil (výsledek se má pamatovat na spojení)
+    public function exec(string $statement): int|false {
+        if (preg_match('/^\s*ALTER\s+TABLE/i', $statement)) { self::$alters++; throw new PDOException('T663: ALTER command denied to user (test)'); }
+        return parent::exec($statement);
+    }
+}
+$LEG = 'appek_t663_legacy';
+$srv->exec("DROP DATABASE IF EXISTS `$LEG`");
+$srv->exec("CREATE DATABASE `$LEG` CHARACTER SET utf8mb4");
+foreach (['vendor_licenses', 'vendor_shop_orders', 'vendor_packages', 'vendor_audit_log', 'vendor_settings'] as $t) {
+    $srv->exec("CREATE TABLE `$LEG`.`$t` LIKE `$SCR`.`$t`");
+}
+$srv->exec("ALTER TABLE `$LEG`.vendor_shop_orders " . implode(', ', array_map(fn($c) => "DROP COLUMN $c", $flagCols)));
+$legPdo = fn() => new T663NoAlterPDO('mysql:host=' . VENDOR_DB_HOST . ";dbname=$LEG;charset=utf8mb4", VENDOR_DB_USER, VENDOR_DB_PASS,
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
+$np = $legPdo();
+$GLOBALS['MAILS'] = [];
+$e1 = shop_order_flags_ensure_cols($np);
+$e2 = shop_order_flags_ensure_cols($np);
+$e3 = shop_order_flags_ensure_cols($legPdo());   // nové spojení: ALTER znovu selže, upozornění už ne (1× za 6 h)
+$alarm = array_values(array_filter($mails('ADMIN-ALERT'), fn($m) => str_contains($m['subj'], 'chybí sloupce stavů plateb')));
+ok($e1 === false && $e2 === false && $e3 === false && count($alarm) === 1 && str_contains($alarm[0]['text'], 'právo ALTER') && T663NoAlterPDO::$alters === 2
+   && (int) $np->query("SELECT COUNT(*) FROM vendor_audit_log WHERE action = 'shop_flags_missing'")->fetchColumn() === 1,
+   'F-2: ALTER nejde → migrace vrátí false, dodavatel dostane upozornění jednou (audit shop_flags_missing), další spojení už ne');
+// souběh dvou prvních požadavků po nasazení: sloupce přidá první, ALTER druhého spadne na „Duplicate column" → v pořádku, bez poplachu
+final class T663RacePDO extends PDO {
+    public static ?Closure $before = null;   // „jiný požadavek" přidá sloupce těsně před naším ALTER
+    public function exec(string $statement): int|false {
+        if (self::$before && preg_match('/^\s*ALTER\s+TABLE/i', $statement)) { $f = self::$before; self::$before = null; $f(); }
+        return parent::exec($statement);
+    }
+}
+$RACE = 'appek_t663_race';
+$srv->exec("DROP DATABASE IF EXISTS `$RACE`");
+$srv->exec("CREATE DATABASE `$RACE` CHARACTER SET utf8mb4");
+foreach (['vendor_shop_orders', 'vendor_audit_log'] as $t) $srv->exec("CREATE TABLE `$RACE`.`$t` LIKE `$SCR`.`$t`");
+$srv->exec("ALTER TABLE `$RACE`.vendor_shop_orders " . implode(', ', array_map(fn($c) => "DROP COLUMN $c", $flagCols)));
+T663RacePDO::$before = fn() => $srv->exec("ALTER TABLE `$RACE`.vendor_shop_orders "
+                                          . implode(', ', array_map(fn($c) => "ADD COLUMN $c " . SHOP_ORDER_FLAG_COLS[$c], $flagCols)));
+$rp = new T663RacePDO('mysql:host=' . VENDOR_DB_HOST . ";dbname=$RACE;charset=utf8mb4", VENDOR_DB_USER, VENDOR_DB_PASS,
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
+$GLOBALS['MAILS'] = [];
+$rOk = shop_order_flags_ensure_cols($rp);
+ok($rOk === true && T663RacePDO::$before === null && !$mails('ADMIN-ALERT')
+   && count(array_intersect($flagCols, $rp->query("SHOW COLUMNS FROM vendor_shop_orders")->fetchAll(PDO::FETCH_COLUMN))) === 6
+   && (int) $rp->query("SELECT COUNT(*) FROM vendor_audit_log WHERE action = 'shop_flags_missing'")->fetchColumn() === 0,
+   'F-2: souběh migrace — ALTER druhého požadavku spadne na „Duplicate column" → true, bez poplachu');
+// neprovedená obnova přes Stripe bez sloupce renewal_skipped (3.0.659: výjimka → rollback → 500 a Stripe opakuje donekonečna)
+$legLic = mklic($np, ['expires_at' => null]);   // licence navždy → nic k prodloužení
+$legRen = mkorder($np, ['order_no' => k_no('REN'), 'tier' => 'renewal', 'renew_license_id' => $legLic, 'rental_months' => 12, 'total_kc' => 3490]);
+$legEv  = json_encode(cs_event('checkout.session.completed', ['client_reference_id' => $legRen['order_no'], 'amount_total' => 349000]),
+                      JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+$legWh  = function () use ($np, $legEv): array {
+    try { return stripe_webhook_handle($np, $legEv, wh_sign($legEv, $GLOBALS['WHSEC'])); }
+    catch (Throwable $e) { return [500, 'EXCEPTION ' . $e->getMessage()]; }
+};
+$GLOBALS['MAILS'] = [];
+[$c1, $b1] = $legWh();
+[$c2, $b2] = $legWh();
+$LEGR   = orow($np, $legRen['id']);
+$skipAl = array_values(array_filter($mails('ADMIN-ALERT'), fn($m) => str_contains($m['subj'], 'neprovedlo')));
+ok($c1 === 200 && $b1 === 'OK · renewal NOT applied (perpetual — refund)' && [$c2, $b2] === [200, 'already paid'] && count($skipAl) === 1
+   && $LEGR['payment_status'] === 'paid' && (int) $LEGR['license_id'] === $legLic && str_contains((string) $LEGR['notes'], VENDOR_RENEWAL_SKIP_MARK)
+   && !array_key_exists('renewal_skipped', $LEGR),
+   "F-2: bez sloupce renewal_skipped → neprovedená obnova přes Stripe = 200 + poznámka + upozornění jednou (je $c1 $b1 / $c2 $b2)");
+// platba k vyřešení: jednou na platbu podle auditu (3.0.659: výjimka → žádné „already" → upozornění s každým opakováním)
+$legP = mkorder($np, ['order_no' => k_no('ORD')]);
+$GLOBALS['MAILS'] = [];
+$p1 = shop_payment_problem($np, orow($np, $legP['id']), 'pi_t663_leg1', 'stripe_webhook', 'T663 nesedí', 'APPEK — T663', 'T');
+$p2 = shop_payment_problem($np, orow($np, $legP['id']), 'pi_t663_leg1', 'stripe_webhook', 'T663 nesedí', 'APPEK — T663', 'T');
+$p3 = shop_payment_problem($np, orow($np, $legP['id']), 'pi_t663_leg2', 'stripe_webhook', 'T663 jiná', 'APPEK — T663', 'T');
+$LEGP = orow($np, $legP['id']);
+ok([$p1, $p2, $p3] === ['sent', 'already', 'sent'] && count($mails('ADMIN-ALERT')) === 2 && substr_count((string) $LEGP['notes'], SHOP_PAYMENT_PROBLEM_MARK) === 2,
+   'F-2: bez sloupců „platba k vyřešení" jednou na platbu (podle auditu), čitelná kopie v poznámce');
+// N2: čitelná kopie i upozornění jednou; stav N2 ani „záznam systému" se z poznámky neodvodí
+$legF = mkorder($np, ['order_no' => k_no('ORD'), 'payment_status' => 'cancelled']);
+$GLOBALS['MAILS'] = [];
+shop_fulfil_failure($np, orow($np, $legF['id']), 'stripe_webhook', new RuntimeException('T663 výpadek'), 'pi_t663_legf');
+shop_fulfil_failure($np, orow($np, $legF['id']), 'stripe_webhook', new RuntimeException('T663 výpadek'), 'pi_t663_legf');
+$LEGF = orow($np, $legF['id']);
+ok(count($mails('ADMIN-ALERT')) === 1 && substr_count((string) $LEGF['notes'], SHOP_FULFIL_FAILED_MARK) === 1 && !shop_fulfil_failed_open($LEGF)
+   && shop_notes_split($LEGF['notes'], $LEGF)['system'] === [],
+   'F-2: bez sloupců N2 → čitelná kopie i upozornění jednou; stav N2 ani „záznam systému" se z poznámky neodvodí');
+// ruční „zaplaceno" bez sloupců → pokus zůstane v payment_id (jako 3.0.656) → pozdní platba téhož pokusu bez falešného „vrátit?"
+$legG = k_gid();
+$legM = mkorder($np, ['order_no' => k_no('ORD'), 'payment_id' => $legG]);
+$legR = shop_mark_paid_manual($np, orow($np, $legM['id']));
+$LEGM = orow($np, $legM['id']);
+$GLOBALS['MAILS'] = [];
+[, $tL] = gopay_callback_handle($np, $legG, k_gp($legM['order_no'], 15980));
+ok($legR === $legG && $LEGM['payment_status'] === 'paid' && $LEGM['payment_id'] === $legG && $tL === 'OK · paid · license generated' && !$mails('ADMIN-ALERT'),
+   "F-2: bez sloupců ruční „zaplaceno\" pokus NEodpojí (jako 3.0.656) → pozdní platba téhož pokusu dokončí bez falešného „vrátit?\" (je $tL)");
+
+// ── 6) zdroj ──
+$gpSrc = file_get_contents($repo . '/api/_gopay_callback_lib.php');
+$whSrc = file_get_contents($repo . '/api/_stripe_webhook_lib.php');
+$vfSrc = file_get_contents($repo . '/api/_stripe_verify_lib.php');
+ok(substr_count($gpSrc, 'shop_detached_payment_report(') === 3 && substr_count($whSrc, 'shop_detached_payment_report(') === 3
+   && substr_count($vfSrc, 'shop_detached_payment_report(') === 1, 'zdroj: odpojený pokus pozná GoPay (3 místa), Stripe webhook (3) i ověření po návratu');
+ok(!str_contains($libSrc, 'SET payment_id = IF(fulfil_failed_at IS NOT NULL') && str_contains($libSrc, 'detached_payment_id = COALESCE(:det, detached_payment_id)')
+   && str_contains((string) file_get_contents($repo . '/api/payment_refund.php'), 'no_payment_id'),
+   'zdroj: ruční „zaplaceno" pokus odpojí do detached_payment_id (nezahodí) — vrácení platby bez payment_id nejde (no_payment_id)');
 
 echo "\n" . ($fails === 0 ? "✅ OK" : "❌ CHYBY") . " — $oks prošlo, $fails selhalo\n";
 exit($fails === 0 ? 0 : 1);

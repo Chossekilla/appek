@@ -71,6 +71,15 @@ function stripe_webhook_same_payment(array $order, array $pay): bool {
     return $pid !== '' && $pid === (string) ($pay['payment_id'] ?? '');
 }
 
+/**
+ * 🔒 v3.0.663 (F-1, kontrola 659) — platba k pokusu, který odpojilo ruční „zaplaceno"? stripe_init ukládá id Checkout Session
+ *   (cs_…), událost nese session i PaymentIntent → porovná obě. Jen u zaplacené objednávky (ruční „zaplaceno").
+ */
+function stripe_webhook_detached_match(array $order, array $pay): bool {
+    return ($order['payment_status'] ?? '') === 'paid'
+        && shop_detached_attempt_match($order, (string) ($pay['object']['id'] ?? ''), (string) ($pay['payment_id'] ?? ''));
+}
+
 /** Částka platby z události pro dodavatele, např. „15 980,00 CZK". */
 function stripe_webhook_amount_text(array $pay): string {
     $o = $pay['object'] ?? [];
@@ -130,6 +139,11 @@ function stripe_webhook_handle(PDO $pdo, string $payload, string $sigHeader): ar
     //   🔔 v3.0.654 JINÁ platba = zákazník zaplatil znovu → dodavatel ji vrátí (dřív tiché „already paid").
     if ($status === 'refunded' || ($status === 'paid' && !empty($order['license_id']))) {
         if ($same) return [200, 'already paid'];
+        // 🔒 v3.0.663 (F-1) — session, kterou odpojilo ruční „zaplaceno": nejspíš TÁŽ platba, jen pozdě → „zkontrolovat" + pi do payment_id
+        if (stripe_webhook_detached_match($order, $pay)) {
+            shop_detached_payment_report($pdo, $order, (string) $pay['payment_id'], stripe_webhook_amount_text($pay), 'Stripe', false, 'stripe_webhook');
+            return [200, 'already paid · manual attempt reported'];
+        }
         stripe_webhook_report($pdo, $order, $pay, stripe_webhook_done_reason($order));
         return [200, 'already paid · other payment reported'];
     }
@@ -154,10 +168,18 @@ function stripe_webhook_handle(PDO $pdo, string $payload, string $sigHeader): ar
     if ($res['status'] === 'already_paid') {
         // souběh: objednávku mezitím vyřídila jiná cesta — téže platby (webhook ∥ ověření) = OK, jiné = vrátit
         if ($res['order'] && !stripe_webhook_same_payment($res['order'], $pay)) {
-            stripe_webhook_report($pdo, $res['order'], $pay, stripe_webhook_done_reason($res['order']));
+            if (stripe_webhook_detached_match($res['order'], $pay)) {   // F-1
+                shop_detached_payment_report($pdo, $res['order'], (string) $pay['payment_id'], stripe_webhook_amount_text($pay), 'Stripe', false, 'stripe_webhook');
+            } else {
+                stripe_webhook_report($pdo, $res['order'], $pay, stripe_webhook_done_reason($res['order']));
+            }
         }
     } elseif (!$same && $status === 'paid' && !empty($res['repaired'])) {
-        stripe_webhook_report($pdo, $res['order'] ?? $order, $pay, 'repaired');   // zaplacená jinak, licence chyběla
+        if (stripe_webhook_detached_match($order, $pay)) {   // F-1: zaplaceno ručně bez licence + platba k odpojené session
+            shop_detached_payment_report($pdo, $res['order'] ?? $order, (string) $pay['payment_id'], stripe_webhook_amount_text($pay), 'Stripe', true, 'stripe_webhook');
+        } else {
+            stripe_webhook_report($pdo, $res['order'] ?? $order, $pay, 'repaired');   // zaplacená jinak, licence chyběla
+        }
     }
     // zrušená objednávka s licencí, znovu zaplacená ('license_exists'): hlásí shop_fulfil_notify — v3.0.656 pro KAŽDOU cestu
     //   (dřív jen tady, a jen když webhook předběhl ověření po návratu)

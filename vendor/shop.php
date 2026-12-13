@@ -42,7 +42,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($action === 'mark_paid') {
             // 🔒 v3.0.656 — jen NEvyřízenou objednávku (dřív bezpodmínečně) + u platby, kterou brána potvrdila, ale vystavení
             //   spadlo (N2, sloupec fulfil_failed_payment_id), i id té platby — viz shop_mark_paid_manual
-            // 🔒 v3.0.659 (F2) — jinak payment_id = NULL: uložený pokus o platbu se zahodí, ať se pozdější platba k němu nahlásí
+            // 🔒 v3.0.659 (F2) — jinak payment_id = NULL, ať pozdější platba k uloženému pokusu není „tatáž platba"
+            // 🔒 v3.0.663 (F-1) — pokus se nezahodí, jde do detached_payment_id: když ho brána potvrdí pozdě, přijde
+            //   „zkontrolovat" (ne „vrátit?") a platba se vrátí do payment_id (vrácení platby) — shop_detached_payment_report
             $attempt = (string) ($order['payment_id'] ?? '');
             $order['payment_id'] = shop_mark_paid_manual($pdo, $order);
             vendor_audit($pdo, $user, 'shop_mark_paid', null, $order['order_no']
@@ -314,7 +316,12 @@ if ($detailId > 0) {
         </div>
         <div class="row">
           <dt>Platba</dt>
-          <dd><?= htmlspecialchars($detail['payment_method']) ?> · <?= htmlspecialchars($detail['payment_status']) ?></dd>
+          <dd><?= htmlspecialchars($detail['payment_method']) ?> · <?= htmlspecialchars($detail['payment_status']) ?>
+            <?php if (!empty($detail['detached_payment_id'])): /* v3.0.663 (F-1) — viz shop_mark_paid_manual */ ?>
+              <br><span style="font-size:12px;color:#86868b">Pokus o platbu z doby před ručním označením: <code><?= htmlspecialchars($detail['detached_payment_id']) ?></code>.
+              Když ho brána potvrdí, přijde upozornění „zkontrolovat" — vracej jen, pokud zákazník zaplatil i jinak.</span>
+            <?php endif; ?>
+          </dd>
         </div>
         <div class="row">
           <dt>Vygenerovaná licence</dt>
@@ -339,7 +346,7 @@ if ($detailId > 0) {
         </div>
       <?php endif; ?>
 
-      <?php $nsplit = shop_notes_split($detail['notes'] ?? null); /* v3.0.659 (F1) — text zákazníka zvlášť od záznamů systému */ ?>
+      <?php $nsplit = shop_notes_split($detail['notes'] ?? null, $detail); /* v3.0.659 (F1) — text zákazníka zvlášť od záznamů systému; v3.0.663 (F-4) jen potvrzené sloupcem */ ?>
       <?php if ($nsplit['customer'] !== ''): ?>
         <div style="margin-top:14px;padding:12px 16px;background:#fafafa;border-radius:10px">
           <strong style="font-size:12px;text-transform:uppercase;color:#86868b">Poznámka zákazníka</strong><br>
