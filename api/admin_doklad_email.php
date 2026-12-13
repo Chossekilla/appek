@@ -239,6 +239,10 @@ foreach ($emails as $email) {
         $odeslano++;
         $detail[] = ['email' => $email, 'stav' => 'odesláno'];
         // 🆕 v3.0.671 — SMTP selhalo a zprávu poslal záložní mail() hostingu → může skončit ve spamu
+        // 🆕 v3.0.672 — bez SMTP jde zpráva přes mail() hostingu: doručí se, ale u příjemce (i u Hostingeru) končí ve spamu
+        if (is_array($cesta) && ($cesta['cesta'] ?? '') === 'mail') {
+            $varovani[] = 'Odesláno bez SMTP (záložní cestou hostingu) — e-mail pravděpodobně skončí příjemci ve SPAMU. Nastavte SMTP: Nastavení → Notifikace → SMTP.';
+        }
         if (is_array($cesta) && ($cesta['cesta'] ?? '') === 'smtp_fallback') {
             $varovani[] = 'SMTP selhalo (' . mb_substr((string) ($cesta['chyba'] ?? ''), 0, 160) . ') — odesláno náhradní cestou hostingu, může skončit ve spamu. Zkontrolujte Nastavení → Notifikace → SMTP.';
         }
