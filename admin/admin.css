@@ -198,3 +198,36 @@ html body #content .sur-cat-btn > span:not(:first-child):not([class*=count]):not
     padding: 10px 6px !important;
   }
 }
+
+/* ============================================================
+   📱 v3.0.663 — MOBILNÍ FAKTURY: kompaktní souhrn, filtry v jednom bloku, bez zdvojeného „+ Nová“
+   - souhrn: částka přes celou šířku, počet + po splatnosti vedle sebe (dřív 3 vysoké karty pod sebou)
+   - filtry: hledání přes šířku, stav + Filtrovat v jednom řádku
+   - když svítí plovoucí tlačítko (FAB „+ Nová …“), velké zelené v hlavičce se na mobilu skryje
+     (dřív dvě stejná tlačítka a FAB navíc zakrýval Filtrovat / první kartu)
+   ============================================================ */
+@media (max-width: 700px) {
+  html body #content .stat-grid.fa-stats {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 8px !important;
+    margin-bottom: 12px !important;
+  }
+  html body #content .stat-grid.fa-stats > .stat-card { padding: 10px 12px !important; min-height: 0 !important; margin: 0 !important; }
+  html body #content .stat-grid.fa-stats > .stat-card:nth-child(2) { order: -1; grid-column: 1 / -1 !important; }
+  html body #content .stat-grid.fa-stats .stat-label { font-size: 12px !important; margin-bottom: 2px !important; }
+  html body #content .stat-grid.fa-stats .stat-value { font-size: 19px !important; line-height: 1.2 !important; }
+
+  html body #content .filters.fa-filters {
+    display: grid !important;
+    grid-template-columns: 1fr auto !important;
+    gap: 8px !important;
+  }
+  html body #content .filters.fa-filters > #ff-q { grid-column: 1 / -1 !important; }
+  html body #content .filters.fa-filters > .filter-dates-row { grid-column: 1 / -1 !important; }
+  html body #content .filters.fa-filters > * { width: auto !important; min-width: 0 !important; margin: 0 !important; }
+  html body #content .filters.fa-filters > button { padding: 0 16px !important; min-height: 44px !important; }
+
+  html body:has(#app-fab:not(.is-hidden)) #content .page-head .btn-big-action { display: none !important; }
+  html body:has(#app-fab:not(.is-hidden)) #content { padding-bottom: 96px !important; }
+}

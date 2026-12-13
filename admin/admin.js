@@ -12684,7 +12684,7 @@ async function renderFaktury(filters = {}, opts = {}) {
       </div>
     </div>
 
-    <div class="stat-grid">
+    <div class="stat-grid fa-stats">
       <div class="stat-card">
         <div class="stat-label">Celkem faktur</div>
         <div class="stat-value">${data.souhrn.celkem}</div>
@@ -12701,7 +12701,7 @@ async function renderFaktury(filters = {}, opts = {}) {
 
     ${dashStylePeriodHtml('fa', filters.datum_od, filters.datum_do)}
 
-    <div class="filters">
+    <div class="filters fa-filters">
       <input class="filter-input" type="search" id="ff-q" enterkeyhint="search" placeholder="Hledat (číslo, odběratel, VS)..." value="${esc(filters.q || '')}" onkeydown="if(event.key==='Enter'){event.preventDefault();applyFakturyFilters()}">
       <select class="filter-select" id="ff-stav" onchange="applyFakturyFilters()">
         <option value="">Všechny stavy</option>
