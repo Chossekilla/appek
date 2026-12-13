@@ -138,3 +138,63 @@ html body #app[style*="display:none"],html body #app[style*="display: none"]{dis
 .fa-card-sum span{font-size:11px;color:var(--text-3)}
 .fa-card-sum b{font-size:17px;font-weight:800;color:var(--primary-dark);white-space:nowrap;font-variant-numeric:tabular-nums}
 html.dark .fa-card-sum b,html.theme-dark .fa-card-sum b{color:var(--primary-border)}
+
+/* ============================================================
+   🧱 v3.0.662 — JEDNOTNÉ TLAČÍTKA HLAVIČKY + DLAŽDICE KATEGORIÍ (Suroviny × Výrobky)
+   1) Vedlejší tlačítka v hlavičce se roztahovala na výšku velkého „+ Nová …“ (64 px) → ovály.
+      Teď drží vlastní výšku a jsou svisle na středu.
+   2) Mřížka kategorií: dřív Výrobky pevně 6 sloupců (na 900 px dlaždice 101 px, zalomené názvy,
+      různé výšky 92/106), Suroviny jiná mřížka i mezera. Teď obě stejně: auto-fill + stejná výška,
+      název max. 2 řádky.
+   ============================================================ */
+html body #content .page-head .btn-secondary,
+html body #content .page-head .btn-primary:not(.btn-big-action) {
+  align-self: center !important;
+  height: auto !important;
+  min-height: 40px !important;
+  max-height: 48px !important;
+  border-radius: 10px !important;
+  padding-top: 8px !important;
+  padding-bottom: 8px !important;
+  line-height: 1.2 !important;
+  white-space: nowrap !important;
+}
+html body #content .page-head .btn-big-action { align-self: center !important; }
+
+html body #content .kat-filter,
+html body #content .sur-cat-grid {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 148px), 1fr)) !important;
+  gap: 10px !important;
+}
+html body #content .kat-filter > .kat-btn,
+html body #content .sur-cat-grid > .sur-cat-btn {
+  height: 100px !important;
+  min-height: 100px !important;
+  max-height: 100px !important;
+  padding: 12px 8px !important;
+  border-radius: 12px !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+}
+html body #content .kat-btn .kat-btn-name,
+html body #content .sur-cat-btn > span:not(:first-child):not([class*=count]):not([class*=badge]) {
+  display: -webkit-box !important;
+  -webkit-line-clamp: 2 !important;
+  -webkit-box-orient: vertical !important;
+  overflow: hidden !important;
+  line-height: 1.25 !important;
+  white-space: normal !important;
+}
+@media (max-width: 600px) {
+  html body #content .kat-filter,
+  html body #content .sur-cat-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+  html body #content .kat-filter > .kat-btn,
+  html body #content .sur-cat-grid > .sur-cat-btn {
+    height: 88px !important; min-height: 88px !important; max-height: 88px !important;
+    padding: 10px 6px !important;
+  }
+}
