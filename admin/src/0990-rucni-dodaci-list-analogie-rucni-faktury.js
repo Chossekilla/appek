@@ -429,6 +429,9 @@ window.rdlVystavit = async function() {
 
   if (!data.datum_vystaveni) return alert('Vyplňte datum vystavení');
   if (!data.datum_dodani) return alert('Vyplňte datum dodání');
+  // 🆕 v3.0.670 — vyfakturovaný DL: uložení přepočítá navázanou fakturu (stejné číslo)
+  if (s.editId && s.faktury_cisla && s.faktury_cisla.length
+      && !confirm(`Dodací list je vyfakturovaný (${s.faktury_cisla.join(', ')}).\n\nPo uložení se faktura přegeneruje podle nových řádků — stejné číslo, nové částky. Pokračovat?`)) return;
 
   try {
     const res = await api('admin_dodaci_listy.php', {
@@ -436,7 +439,8 @@ window.rdlVystavit = async function() {
       body: data,
     });
     closeModal();
-    alert(s.editId ? `Dodací list byl upraven.` : `Dodací list ${res.cislo} byl vystaven.`);
+    const pregen = (res.faktury || []).map((f) => `\n${f.cislo}: ${fmt(f.pred)} → ${fmt(f.po)}`).join('');
+    alert(s.editId ? `Dodací list byl upraven.${pregen ? '\n\nPřegenerovaná faktura:' + pregen : ''}` : `Dodací list ${res.cislo} byl vystaven.`);
     window.open(`../api/dodaci_list.php?dl_id=${res.id || s.editId}`, '_blank');
     navigate('dodaci_listy');
   } catch (e) {

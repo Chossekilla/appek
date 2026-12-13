@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/_mena_lib.php'; // 💱 v3.0.642 — částky v měně dokladu (mena_doc_pole)
 require_once __DIR__ . '/_admin_auth.php';
+require_once __DIR__ . '/_faktura_lib.php'; // 🆕 v3.0.670 — faktura_pregenerovat_z_dl (úprava vyfakturovaného DL)
 cors_headers();
 require_admin();
 
@@ -68,6 +69,8 @@ try {
         // 💱 v3.0.642 — částky v měně DOKLADU (jako na PDF)
         $_one = [$dl]; mena_doc_pole($pdo, 'dodaci_listy', $_one); $dl = $_one[0];
         mena_doc_pole($pdo, 'faktury', $dl['faktury']);
+        // 🆕 v3.0.670 — Nastavení → Doklady: úprava vyfakturovaného DL + přegenerování faktury
+        $dl['lze_upravit_po_fakturaci'] = nastaveni_get($pdo, 'dl_uprava_po_fakturaci', '0') === '1';
         json_response($dl);
     }
 
@@ -173,6 +176,35 @@ try {
         $d = json_decode(file_get_contents('php://input'), true);
         if (!is_array($d)) json_error('Chybný JSON', 400);
 
+        // 🆕 v3.0.670 — „🔄 Přegenerovat fakturu" z detailu DL: přepočte všechny faktury navázané na DL
+        //   z aktuálních řádků DL. Jen se zapnutým Nastavení → Doklady → dl_uprava_po_fakturaci.
+        if (($d['action'] ?? '') === 'pregenerovat_fakturu' && !empty($d['id'])) {
+            if (nastaveni_get($pdo, 'dl_uprava_po_fakturaci', '0') !== '1') {
+                json_error('Přegenerování faktury je vypnuté (Nastavení → Údržba → Doklady)', 403);
+            }
+            $dl_id = (int) $d['id'];
+            $pdo->beginTransaction();
+            try {
+                $fq = $pdo->prepare("SELECT DISTINCT faktura_id FROM faktury_dodaci_listy WHERE dodaci_list_id = :id");
+                $fq->execute(['id' => $dl_id]);
+                $faIds = array_map('intval', $fq->fetchAll(PDO::FETCH_COLUMN));
+                if (!$faIds) { $pdo->rollBack(); json_error('Dodací list nemá navázanou fakturu', 409); }
+                $vysledek = [];
+                foreach ($faIds as $faId) $vysledek[] = faktura_pregenerovat_z_dl($pdo, $faId);
+                $pdo->commit();
+                json_response(['ok' => true, 'faktury' => $vysledek]);
+            } catch (PDOException $e) {          // PDOException dědí z RuntimeException → DB chyby NE jako 409 s textem SQL
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $e;
+            } catch (RuntimeException $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                json_error($e->getMessage(), in_array($e->getCode(), [404, 409], true) ? $e->getCode() : 409);
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $e;
+            }
+        }
+
         // === EDITACE EXISTUJÍCÍHO DL ===
         if (($d['action'] ?? '') === 'upravit' && !empty($d['id'])) {
             $dl_id = (int) $d['id'];
@@ -199,7 +231,10 @@ try {
             $chk->execute(['id' => $dl_id]);
             $dlStav = $chk->fetch();
             if (!$dlStav) json_error('Dodací list nenalezen', 404);
-            if (!empty($dlStav['faktura_cislo']) || (int) $dlStav['fakturovano'] === 1) {
+            // 🆕 v3.0.670 — se zapnutým Nastavení → Doklady → dl_uprava_po_fakturaci jde upravit i vyfakturovaný DL;
+            //   navázané faktury se ve STEJNÉ transakci přegenerují (řádky PDF = součet „K úhradě").
+            $upravaPoFakt = nastaveni_get($pdo, 'dl_uprava_po_fakturaci', '0') === '1';
+            if (!$upravaPoFakt && (!empty($dlStav['faktura_cislo']) || (int) $dlStav['fakturovano'] === 1)) {
                 json_error('Dodací list je už vyfakturovaný' . (!empty($dlStav['faktura_cislo']) ? ' (faktura ' . $dlStav['faktura_cislo'] . ')' : '')
                     . ' — nelze ho upravit. Opravu dodaného plnění řešte dobropisem k faktuře.', 409);
             }
@@ -259,7 +294,7 @@ try {
                 // 🐛 v3.0.644 — souběh s vystavením faktury: znovu ověř pod zámkem řádku DL
                 $lk = $pdo->prepare("SELECT fakturovano FROM dodaci_listy WHERE id = :id FOR UPDATE");
                 $lk->execute(['id' => $dl_id]);
-                if ((int) $lk->fetchColumn() === 1) {
+                if (!$upravaPoFakt && (int) $lk->fetchColumn() === 1) {
                     $pdo->rollBack();
                     json_error('Dodací list byl mezitím vyfakturován — nelze ho upravit. Opravu řešte dobropisem k faktuře.', 409);
                 }
@@ -303,10 +338,26 @@ try {
                 }
 
                 require_once __DIR__ . '/_mena_lib.php'; mena_ulozit_castku($pdo, 'dodaci_listy', $dl_id);   // 💱 v3.0.643
+                // 🆕 v3.0.670 — vyfakturovaný DL: přegeneruj navázané faktury ve stejné transakci
+                //   (selže-li jedna — např. dobropis na řádky — vrátí se i úprava DL)
+                $pregen = [];
+                if ($upravaPoFakt) {
+                    $fq = $pdo->prepare("SELECT DISTINCT faktura_id FROM faktury_dodaci_listy WHERE dodaci_list_id = :id");
+                    $fq->execute(['id' => $dl_id]);
+                    foreach (array_map('intval', $fq->fetchAll(PDO::FETCH_COLUMN)) as $faId) {
+                        $pregen[] = faktura_pregenerovat_z_dl($pdo, $faId);
+                    }
+                }
                 $pdo->commit();
-                json_response(['ok' => true, 'id' => $dl_id]);
+                json_response(['ok' => true, 'id' => $dl_id, 'faktury' => $pregen]);
+            } catch (PDOException $e) {          // PDOException dědí z RuntimeException → DB chyby NE jako 409 s textem SQL
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $e;
+            } catch (RuntimeException $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                json_error($e->getMessage(), in_array($e->getCode(), [404, 409], true) ? $e->getCode() : 409);
             } catch (Throwable $e) {
-                $pdo->rollBack();
+                if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
             }
         }

@@ -434,6 +434,8 @@ if ($method === 'PUT') {
         'firma_jazyk_dokladu',
         // 🆕 v3.0.358 — zamknout mazání vydaných dokladů (faktura/DL) kvůli souvislosti číselné řady: '1'|'0'
         'faktura_zamknout_mazani',
+        // 🆕 v3.0.670 — povolit úpravu vyfakturovaného DL + přegenerování faktury (stejné číslo): '1'|'0' (default 0)
+        'dl_uprava_po_fakturaci',
         // 🌍 Lokalizace — jazyk UI, měna, formát data, země pro doklady
         'firma_jazyk',        // 'cs' | 'en' | 'es' — UI jazyk
         'firma_locale',       // 'cs-CZ' | 'en-US' | 'en-GB' | 'es-ES' | 'es-MX' — Intl locale
@@ -513,6 +515,8 @@ if ($method === 'PUT') {
                 $ignored[] = $klic;
                 continue;
             }
+            // 🆕 v3.0.670 — přepínač úpravy vyfakturovaného DL: jen '1' zapíná, cokoli jiného = '0'
+            if ($klic === 'dl_uprava_po_fakturaci') $hodnota = ($hodnota === '1') ? '1' : '0';
             // 🧭 v3.0.661 — menu_skryte: jen platné klíče stránek, Přehled a Nastavení nikdy (ať jde menu vrátit)
             if ($klic === 'menu_skryte') {
                 $arr = json_decode($hodnota, true);

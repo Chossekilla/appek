@@ -9,6 +9,15 @@ window.toggleZamknoutMazani = async function (cb) {
   } catch (e) { cb.checked = !cb.checked; toastError('Nepodařilo se uložit: ' + (e.message || e)); }
 };
 
+// 🆕 v3.0.670 — Doklady: povolit úpravu vyfakturovaného DL + „Přegenerovat fakturu" (default vypnuto)
+window.toggleDlUpravaPoFakturaci = async function (cb) {
+  if (cb.checked && !confirm('Povolit úpravu vyfakturovaných dodacích listů?\n\nPo úpravě se navázaná faktura přepočítá (stejné číslo) — mění se vydaný daňový doklad. U uhrazené faktury může vzniknout přeplatek / nedoplatek a faktura už odeslaná odběrateli nebo do účetnictví se tím neaktualizuje.')) { cb.checked = false; return; }
+  try {
+    await api('admin_nastaveni.php', { method: 'PUT', body: JSON.stringify({ dl_uprava_po_fakturaci: cb.checked ? '1' : '0' }) });
+    toastSuccess(cb.checked ? 'Úprava vyfakturovaných DL povolena' : 'Úprava vyfakturovaných DL vypnuta 🔒');
+  } catch (e) { cb.checked = !cb.checked; toastError('Nepodařilo se uložit: ' + (e.message || e)); }
+};
+
 // 🐛 v3.0.591 — „po přepnutí / změně okno skočí nahoru": ~20 přepínačů v Nastavení volá renderNastaveni()
 //   napřímo (bez keepScroll) → innerHTML znovu = scroll na začátek. Obal: když je Nastavení UŽ vykreslené
 //   (značka data-ns-root v #content), překreslí se se zachovaným scrollem; příchod z jiné stránky začne nahoře.
@@ -798,6 +807,11 @@ async function _renderNastaveniInner() {
           <input type="checkbox" ${n.faktura_zamknout_mazani === '0' ? '' : 'checked'} onchange="toggleZamknoutMazani(this)" style="width:18px;height:18px;margin-top:1px;flex-shrink:0;accent-color:var(--primary)">
           <span><strong>Zamknout mazání vydaných dokladů</strong> (faktury, dodací listy)<br>
           <span style="color:var(--text-3)">Doporučeno zapnuto — číselná řada dokladů musí být souvislá (zákon). Opravy řešte storno/dobropisem. Vypnutím umožníte trvalé smazání = díra v řadě.</span></span>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;margin-top:12px">
+          <input type="checkbox" ${n.dl_uprava_po_fakturaci === '1' ? 'checked' : ''} onchange="toggleDlUpravaPoFakturaci(this)" style="width:18px;height:18px;margin-top:1px;flex-shrink:0;accent-color:var(--primary)">
+          <span><strong>Povolit úpravu vyfakturovaných dodacích listů</strong> + tlačítko „🔄 Přegenerovat fakturu"<br>
+          <span style="color:var(--text-3)">Po uložení DL se navázaná faktura přepočítá (stejné číslo, nové částky). Mění se vydaný doklad — u uhrazené faktury hlídejte přeplatek / nedoplatek. Výchozí vypnuto = opravy dobropisem.</span></span>
         </label>
       </div>
       <!-- 🆕 v3.0.645 — ⏰ Plánované úlohy (CRON): adresa pro odkazy z cronu (vč. podsložky) + příkazy pro hPanel -->

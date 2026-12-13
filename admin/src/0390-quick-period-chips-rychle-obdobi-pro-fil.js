@@ -254,7 +254,8 @@ window.openDodaciListDetail = async function(id) {
           <a href="../api/admin_export_dl.php?action=csv-detail&id=${dl.id}" class="btn-secondary" style="text-decoration:none" title="Stáhnout CSV s položkami pro Money / Pohoda / Excel">📊 CSV export</a>
           <button class="btn-secondary" onclick='tiskDodaciList(${JSON.stringify({id: dl.id, objednavka_id: dl.objednavka_id || null})})' title="Otevře tiskový dialog (PDF / tiskárna)">🖨️ Tisk</button>
           <button class="btn-secondary" onclick="printQueue.add({type:'dl', id: ${dl.id}, label: 'DL ${esc(dl.cislo || '#'+dl.id)}'})" title="Přidat do fronty pro hromadný tisk">➕🖨️</button>
-          ${(dl.faktury.length > 0 || dl.fakturovano == 1) ? '' : `<button class="btn-secondary" onclick="closeModal(); upravitDodaciList(${dl.id})">✏️ Upravit</button>`}
+          ${(dl.faktury.length > 0 || dl.fakturovano == 1) && !dl.lze_upravit_po_fakturaci ? '' : `<button class="btn-secondary" onclick="closeModal(); upravitDodaciList(${dl.id})">✏️ Upravit</button>`}
+          ${dl.faktury.length > 0 && dl.lze_upravit_po_fakturaci ? `<button class="btn-secondary" onclick="dlPregenerovatFakturu(${dl.id}, '${esc(dl.faktury.map((f) => f.cislo).join(', ')).replace(/'/g, '')}')" title="Přepočítat navázanou fakturu podle aktuálních řádků dodacího listu (stejné číslo)">🔄 Přegenerovat fakturu</button>` : ''}
         </div>
         <div class="form-actions-icons-row">
           <button class="btn-icon-corner" onclick="tiskNaTermo('dl', ${dl.id}, '${esc(dl.cislo).replace(/'/g, '')}')" title="Tisk na termo-tiskárnu (účtenka / bon)" aria-label="Tisk na tiskárnu">🖨️</button>
@@ -269,6 +270,20 @@ window.openDodaciListDetail = async function(id) {
           : `<button class="btn-primary btn-green" onclick="vytvoritFakturuZDL(${dl.id}, ${dl.objednavka_id || 'null'})">💰 Vystavit fakturu</button>`}
       </div>
     `, 'wide');
+  } catch (e) {
+    alert('Chyba: ' + e.message);
+  }
+};
+
+// 🆕 v3.0.670 — „🔄 Přegenerovat fakturu" (Nastavení → Doklady → úprava vyfakturovaného DL)
+window.dlPregenerovatFakturu = async function(dlId, cisla) {
+  if (!confirm(`Přegenerovat fakturu ${cisla} podle aktuálních řádků dodacího listu?\n\nČíslo faktury zůstane, částky se přepočítají. Úhrady se nemění — u uhrazené faktury může vzniknout přeplatek / nedoplatek.`)) return;
+  try {
+    const res = await api('admin_dodaci_listy.php', { method: 'POST', body: { action: 'pregenerovat_fakturu', id: dlId } });
+    const txt = (res.faktury || []).map((f) => `${f.cislo}: ${fmt(f.pred)} → ${fmt(f.po)}`).join('\n');
+    alert('Faktura přegenerována.\n\n' + txt);
+    closeModal();
+    openDodaciListDetail(dlId);
   } catch (e) {
     alert('Chyba: ' + e.message);
   }
@@ -291,6 +306,7 @@ window.upravitDodaciList = async function(id) {
       datum_dodani: dl.datum_dodani,
       poznamka: dl.poznamka || '',
       mena_pevna: dl.doc_mena || null,   // 💱 🆕 v3.0.645 — měna vystaveného DL (jen zobrazení, nemění se)
+      faktury_cisla: (dl.faktury || []).map((f) => f.cislo),   // 🆕 v3.0.670 — vyfakturovaný DL: potvrzení přegenerování
       polozky: dl.polozky.map(p => {
         // 🐛 v3.0.644 — sazba 0 % zůstane 0 % (dřív `|| 12` dělalo z osvobozené položky / řádku
         //   voucheru 12 % → tiše se změnilo DPH i celkem DL). 12 jen když sazba chybí.
