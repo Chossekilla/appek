@@ -60,10 +60,24 @@ function appek_mail_sink_active(): bool {
     return (defined('APPEK_MAIL_SINK') && APPEK_MAIL_SINK) || is_file(__DIR__ . '/.mail-sink');
 }
 
-function appek_mail_sink_write(string $to, string $subjectEnc): bool {
+function appek_mail_sink_write(string $to, string $subjectEnc, string $body = '', string $headers = ''): bool {
     $subj = function_exists('mb_decode_mimeheader') ? mb_decode_mimeheader($subjectEnc) : $subjectEnc;
-    $line = json_encode(['t' => date('c'), 'to' => $to, 'subj' => $subj], JSON_UNESCAPED_UNICODE) . "\n";
+    $line = json_encode(['t' => date('c'), 'to' => $to, 'subj' => $subj, 'bytes' => strlen($body),
+                         'priloha' => (bool) preg_match('/Content-Disposition:\s*attachment/i', $body)], JSON_UNESCAPED_UNICODE) . "\n";
     @file_put_contents(__DIR__ . '/.mail-sink.log', $line, FILE_APPEND | LOCK_EX);
+    // 🆕 v3.0.671 — celá zpráva (.eml) pro kontrolu obsahu a příloh; drží se jen posledních 20 (inode kvóta)
+    if ($body !== '') {
+        $dir = __DIR__ . '/.mail-sink-msgs';
+        if (!is_dir($dir)) @mkdir($dir, 0750, true);
+        if (is_dir($dir)) {
+            @file_put_contents($dir . '/' . date('Ymd-His') . '-' . substr(bin2hex(random_bytes(4)), 0, 8) . '.eml',
+                "To: $to\r\nSubject: $subjectEnc\r\n" . $headers . "\r\n\r\n" . $body);
+            $soubory = glob($dir . '/*.eml') ?: [];
+            sort($soubory);
+            foreach (array_slice($soubory, 0, max(0, count($soubory) - 20)) as $old) @unlink($old);
+        }
+    }
+    $GLOBALS['appek_mail_posledni'] = ['cesta' => 'sink'];
     return true;
 }
 
@@ -132,18 +146,30 @@ function appek_mail_headers_doplnit(string $headers, array $cfg, bool $smtpOn): 
     return $hdr;
 }
 
+/**
+ * 🆕 v3.0.671 — $GLOBALS['appek_mail_posledni'] = ['cesta' => 'sink'|'mail'|'smtp'|'smtp_fallback', 'chyba' => …]
+ *   → volající (odeslání dokladu) může říct, že SMTP selhalo a zpráva šla záložním mail() hostingu
+ *   (ten vrací true, i když zpráva skončí ve spamu kvůli DMARC). Chování odesílání se nemění.
+ */
 function appek_mail_raw(string $to, string $subjectEnc, string $body, string $headers): bool {
-    if (appek_mail_sink_active()) return appek_mail_sink_write($to, $subjectEnc);
+    if (appek_mail_sink_active()) return appek_mail_sink_write($to, $subjectEnc, $body, $headers);
     $cfg = smtp_cfg(db());
     $smtpOn = smtp_is_on($cfg);
     try { $headers = appek_mail_headers_doplnit($headers, $cfg, $smtpOn); } catch (Throwable $e) { error_log('mail hlavičky: ' . $e->getMessage()); }
-    if (!$smtpOn) return @mail($to, $subjectEnc, $body, $headers);
+    if (!$smtpOn) {
+        $ok = @mail($to, $subjectEnc, $body, $headers);
+        $GLOBALS['appek_mail_posledni'] = ['cesta' => 'mail', 'chyba' => $ok ? '' : 'mail() hostingu zprávu nepřijal'];
+        return $ok;
+    }
     try {
         smtp_deliver($cfg, $to, $subjectEnc, $body, $headers);
+        $GLOBALS['appek_mail_posledni'] = ['cesta' => 'smtp', 'chyba' => ''];
         return true;
     } catch (Throwable $e) {
         error_log('SMTP selhalo (' . $e->getMessage() . '), fallback na mail()');
-        return @mail($to, $subjectEnc, $body, $headers);
+        $ok = @mail($to, $subjectEnc, $body, $headers);
+        $GLOBALS['appek_mail_posledni'] = ['cesta' => $ok ? 'smtp_fallback' : 'smtp', 'chyba' => $e->getMessage()];
+        return $ok;
     }
 }
 

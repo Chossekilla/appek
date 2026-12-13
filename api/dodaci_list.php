@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/_admin_auth.php';
 require_once __DIR__ . '/_i18n.php';      // 🌍 v3.0.640 — jazyk dokladu (cs/en/es)
 require_once __DIR__ . '/_mena_lib.php';  // 💱 v3.0.640 — měna dokladu (snapshot)
+require_once __DIR__ . '/_doklad_data_lib.php'; // 🆕 v3.0.671 — načtení DL/objednávky (sdílené s PDF přílohou)
 session_secure_start(); // 🔒 v3.0.349 — start session PŘED B2B gate (jinak $_SESSION prázdné → i vlastník DL 401)
 
 // 🆕 v2.9.164 — public access přes signed token z e-mailu (alternativa k admin login).
@@ -54,142 +55,7 @@ require_once __DIR__ . '/_schema_lib.php';
 ensure_dodaci_list_polozky_schema($pdo);
 ensure_dodaci_listy_schema($pdo);
 
-// =============================================================
-// Helpery — načtení DL (single) podle dl_id NEBO objednávka_id
-// =============================================================
-function nacti_dl_z_objednavky(PDO $pdo, int $id): ?array {
-    $stmt = $pdo->prepare("
-        SELECT o.*, od.nazev AS odb_nazev, od.ico, od.dic,
-               od.ulice AS odb_ulice, od.mesto AS odb_mesto, od.psc AS odb_psc,
-               md.nazev AS misto_nazev, md.ulice AS misto_ulice,
-               md.mesto AS misto_mesto, md.psc AS misto_psc,
-               md.kontaktni_osoba AS misto_kontakt, md.telefon AS misto_tel,
-               dl.id AS dl_id, dl.cislo AS dl_cislo, dl.datum_vystaveni AS dl_vystaveni
-        FROM objednavky o
-        JOIN odberatele od ON od.id = o.odberatel_id
-        LEFT JOIN mista_dodani md ON md.id = o.misto_dodani_id
-        LEFT JOIN dodaci_listy dl ON dl.objednavka_id = o.id
-        WHERE o.id = :id
-    ");
-    $stmt->execute(['id' => $id]);
-    $o = $stmt->fetch();
-    if (!$o) return null;
-
-    if (!empty($o['dl_id'])) {
-        $stmt = $pdo->prepare("
-            SELECT vyrobek_cislo, vyrobek_nazev, jednotka, mnozstvi, cena_bez_dph, sazba_dph
-            FROM dodaci_list_polozky
-            WHERE dodaci_list_id = :id
-            ORDER BY vyrobek_nazev
-        ");
-        $stmt->execute(['id' => $o['dl_id']]);
-        $polozky = $stmt->fetchAll();
-        $cislo_dl = $o['dl_cislo'];
-    } else {
-        // 🆕 v3.0.274 — LEFT JOIN (dřív INNER) + COALESCE: volné řádky příplatků
-        //   (doprava/poplatek, vyrobek_id=NULL) se MUSÍ objevit na náhledu DL i v Kč součtu.
-        //   p.vyrobek_id → ks-count je sčítá jen u reálných produktů (ne u poplatků).
-        $stmt = $pdo->prepare("
-            SELECT p.vyrobek_id,
-                   COALESCE(v.cislo, '') AS vyrobek_cislo,
-                   COALESCE(v.nazev, p.vyrobek_nazev) AS vyrobek_nazev,
-                   COALESCE(j.kod, p.jednotka) AS jednotka, p.mnozstvi, p.cena_bez_dph, p.sazba_dph
-            FROM objednavky_polozky p
-            LEFT JOIN vyrobky v ON v.id = p.vyrobek_id
-            LEFT JOIN jednotky j ON j.id = v.jednotka_id
-            WHERE p.objednavka_id = :id
-            ORDER BY (p.vyrobek_id IS NULL), COALESCE(v.nazev, p.vyrobek_nazev)
-        ");
-        $stmt->execute(['id' => $id]);
-        $polozky = $stmt->fetchAll();
-        $cislo_dl = 'DL-' . date('Y', strtotime($o['datum_dodani'])) . '-XXXX (' . _t_lang(doc_lang_resolve($pdo, (int) $o['odberatel_id'], $_GET['lang'] ?? null), 'náhled') . ')';
-    }
-    $mena = mena_doklad($pdo, 'objednavky', $o);   // 💱 DL k objednávce = měna objednávky
-    return ['o' => $o, 'polozky' => $polozky, 'cislo_dl' => $cislo_dl, 'mena' => $mena,
-            'lang' => doc_lang_resolve($pdo, (int) $o['odberatel_id'], $_GET['lang'] ?? null)];
-}
-
-function nacti_dl_primo(PDO $pdo, int $dl_id): ?array {
-    $stmt = $pdo->prepare("
-        SELECT dl.*,
-               od.nazev AS odb_nazev, od.ico, od.dic,
-               od.ulice AS odb_ulice, od.mesto AS odb_mesto, od.psc AS odb_psc,
-               md.nazev AS misto_nazev, md.ulice AS misto_ulice,
-               md.mesto AS misto_mesto, md.psc AS misto_psc,
-               md.kontaktni_osoba AS misto_kontakt, md.telefon AS misto_tel,
-               o.cislo AS objednavka_cislo
-        FROM dodaci_listy dl
-        JOIN odberatele od ON od.id = dl.odberatel_id
-        LEFT JOIN mista_dodani md ON md.id = dl.misto_dodani_id
-        LEFT JOIN objednavky o ON o.id = dl.objednavka_id
-        WHERE dl.id = :id
-    ");
-    $stmt->execute(['id' => $dl_id]);
-    $dl = $stmt->fetch();
-    if (!$dl) return null;
-
-    $stmt = $pdo->prepare("
-        SELECT vyrobek_id, vyrobek_cislo, vyrobek_nazev, jednotka, mnozstvi, cena_bez_dph, sazba_dph
-        FROM dodaci_list_polozky
-        WHERE dodaci_list_id = :id
-        ORDER BY id
-    ");
-    $stmt->execute(['id' => $dl_id]);
-    $polozky = $stmt->fetchAll();
-
-    $cislo_dl = $dl['cislo'];
-    $o = [
-        'cislo'        => $dl['objednavka_cislo'] ?? '',
-        'datum_dodani' => $dl['datum_dodani'],
-        'odb_nazev'    => $dl['odb_nazev_snapshot'] ?: $dl['odb_nazev'],
-        'ico'          => $dl['odb_ico_snapshot']   ?: $dl['ico'],
-        'dic'          => $dl['odb_dic_snapshot']   ?: $dl['dic'],
-        'odb_ulice'    => $dl['odb_ulice_snapshot'] ?: $dl['odb_ulice'],
-        'odb_mesto'    => $dl['odb_mesto_snapshot'] ?: $dl['odb_mesto'],
-        'odb_psc'      => $dl['odb_psc_snapshot']   ?: $dl['odb_psc'],
-        'misto_nazev'  => $dl['misto_nazev'],
-        'misto_ulice'  => $dl['misto_ulice'],
-        'misto_mesto'  => $dl['misto_mesto'],
-        'misto_psc'    => $dl['misto_psc'],
-        'misto_kontakt'=> $dl['misto_kontakt'],
-        'misto_tel'    => $dl['misto_tel'],
-        'poznamka'     => $dl['poznamka'] ?? null,
-    ];
-    // 💱 DL s objednávkou dědí její měnu, ruční DL má vlastní snapshot
-    if (!empty($dl['objednavka_id'])) {
-        $oq = $pdo->prepare("SELECT id, mena, mena_kurz, mena_zaklad FROM objednavky WHERE id = ?");
-        $oq->execute([(int) $dl['objednavka_id']]);
-        $mena = mena_doklad($pdo, 'objednavky', $oq->fetch() ?: ['id' => 0]);
-    } else {
-        $mena = mena_doklad($pdo, 'dodaci_listy', $dl);
-    }
-    return ['o' => $o, 'polozky' => $polozky, 'cislo_dl' => $cislo_dl, 'mena' => $mena,
-            'lang' => doc_lang_resolve($pdo, (int) $dl['odberatel_id'], $_GET['lang'] ?? null)];
-}
-
-function pripravit_dl_render(array $data): array {
-    $o = $data['o'];
-    $polozky = $data['polozky'];
-    $cislo_dl = $data['cislo_dl'];
-
-    $datum = $o['datum_dodani'];   // formátuje šablona podle jazyka dokladu
-    $misto = $o['misto_nazev']
-        ? $o['misto_nazev'] . ', ' . trim($o['misto_ulice'] . ', ' . $o['misto_mesto'] . ' ' . $o['misto_psc'], ' ,')
-        : trim($o['odb_ulice'] . ', ' . $o['odb_mesto'] . ' ' . $o['odb_psc'], ' ,');
-
-    $celkem_ks = 0; $celkem_kc = 0;
-    foreach ($polozky as $p) {
-        // Příplatkové řádky (doprava/poplatek, vyrobek_id=NULL) se počítají do Kč, ne do „kusů"
-        if (!array_key_exists('vyrobek_id', $p) || $p['vyrobek_id'] !== null) $celkem_ks += $p['mnozstvi'];
-        $celkem_kc += $p['cena_bez_dph'] * $p['mnozstvi'];
-    }
-    return [
-        'o' => $o, 'polozky' => $polozky, 'cislo_dl' => $cislo_dl,
-        'datum' => $datum, 'misto' => $misto,
-        'celkem_ks' => $celkem_ks, 'celkem_kc' => $celkem_kc,
-        'mena' => $data['mena'], 'lang' => $data['lang'],
-    ];
-}
+// 🆕 v3.0.671 — načítací helpery (nacti_dl_z_objednavky/nacti_dl_primo/pripravit_dl_render) v _doklad_data_lib.php
 
 // =============================================================
 // Sběr ID — single (?id=X NEBO ?dl_id=X) nebo bulk (?ids=… / ?dl_ids=…)
@@ -228,7 +94,8 @@ if (empty($dl_render)) {
         $d = nacti_dl_primo($pdo, (int) $_GET['dl_id']);
         if ($d) $dl_render[] = pripravit_dl_render($d);
     } elseif (!empty($_GET['id'])) {
-        $d = nacti_dl_z_objednavky($pdo, (int) $_GET['id']);
+        // 🆕 v3.0.671 — odkaz z e-mailu typu obj = řádky objednávky (ne prvního DL)
+        $d = nacti_dl_z_objednavky($pdo, (int) $_GET['id'], ($_token_typ ?? null) === 'obj');
         if ($d) $dl_render[] = pripravit_dl_render($d);
     } else {
         http_response_code(400); die('Chybí ID');

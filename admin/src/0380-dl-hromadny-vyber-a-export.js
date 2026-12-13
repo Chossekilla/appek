@@ -85,6 +85,27 @@ window.dlBulkVystavitFakturu = async function() {
   }
 };
 
+// 🆕 v3.0.671 — společné hromadné odeslání dokladů: počítá jen skutečně odeslané, sbírá důvody chyb a varování
+window._dokladyBulkOdeslat = async function(typ, doklady, zprava) {
+  let ok = 0, sPdf = 0;
+  const chyby = [], varovani = new Set();
+  for (const d of doklady) {
+    try {
+      const r = await api('admin_doklad_email.php', {
+        method: 'POST',
+        body: { typ, id: d.id, emails: [d.email], predmet: '', zprava },
+      });
+      if (r && r.ok && r.odeslano > 0) { ok++; if (r.priloha === 'PDF přiloženo') sPdf++; }
+      else chyby.push(`${d.cislo}: ${(r && r.error) || 'neodesláno'}`);
+      (r && r.varovani || []).forEach(x => varovani.add(x));
+    } catch (e) { chyby.push(`${d.cislo}: ${e.message}`); }
+  }
+  let txt = `✓ Odesláno: ${ok} z ${doklady.length}` + (ok ? ` (📎 PDF v příloze: ${sPdf})` : '');
+  if (chyby.length) txt += `\n\n✗ Neodesláno (${chyby.length}):\n` + chyby.slice(0, 8).join('\n') + (chyby.length > 8 ? `\n… a ${chyby.length - 8} dalších` : '');
+  if (varovani.size) txt += '\n\n⚠️ ' + [...varovani].join('\n⚠️ ');
+  return txt;
+};
+
 window.dlBulkOdeslatEmailem = function() {
   const ids = [...(state._dlSelected || [])];
   if (ids.length === 0) return alert('Nejprve vyber dodací listy.');
@@ -122,17 +143,9 @@ window.dlBulkOdeslatEmailemProvest = async function() {
   if (vybrane.length === 0) return alert('Žádný z vybraných DL nemá e-mail odběratele.');
   const btn = document.querySelector('.modal-card .btn-green');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Odesílám…'; }
-  let ok = 0, chyby = 0;
-  for (const d of vybrane) {
-    try {
-      await api('admin_doklad_email.php', {
-        method: 'POST',
-        body: { typ: 'dl', id: d.id, emails: [d.odberatel_email], predmet: '', zprava },
-      });
-      ok++;
-    } catch (e) { chyby++; }
-  }
-  alert(t('confirm_send_finished', { ok, chyby_text: chyby > 0 ? `\n✗ Chyby: ${chyby}` : '' }));
+  // 🐛 v3.0.671 — počítej jen skutečně odeslané (dřív ok++ i při selhání SMTP) + ukaž proč selhalo
+  const v = await _dokladyBulkOdeslat('dl', vybrane.map(d => ({ id: d.id, cislo: d.cislo, email: d.odberatel_email })), zprava);
+  alert(v);
   closeModal();
 };
 
@@ -174,17 +187,9 @@ window.faBulkOdeslatEmailemProvest = async function() {
   if (vybrane.length === 0) return alert('Žádná z vybraných faktur nemá e-mail odběratele.');
   const btn = document.querySelector('.modal-card .btn-green');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Odesílám…'; }
-  let ok = 0, chyby = 0;
-  for (const f of vybrane) {
-    try {
-      await api('admin_doklad_email.php', {
-        method: 'POST',
-        body: { typ: 'fa', id: f.id, emails: [f.odberatel_email], predmet: '', zprava },
-      });
-      ok++;
-    } catch (e) { chyby++; }
-  }
-  alert(t('confirm_send_finished', { ok, chyby_text: chyby > 0 ? `\n✗ Chyby: ${chyby}` : '' }));
+  const v = await _dokladyBulkOdeslat('fa', vybrane.map(f => ({ id: f.id, cislo: f.cislo, email: f.odberatel_email })), zprava);
+  alert(v);
+  if (state.current === 'faktury') { try { navigate('faktury'); } catch (_) {} }
   closeModal();
 };
 

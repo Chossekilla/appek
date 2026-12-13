@@ -25,6 +25,7 @@ try {
                    o.id AS o_id,
                    o.datum_dodani AS obj_datum_dodani,
                    od.nazev AS odberatel_nazev,
+                   od.email AS odberatel_email,   -- 🐛 v3.0.671 — ✉️ v detailu DL měl prázdného příjemce
                    od.ico AS odberatel_ico,
                    od.dic AS odberatel_dic,
                    od.ulice AS odberatel_ulice,
@@ -83,6 +84,7 @@ try {
                    o.cislo AS objednavka_cislo,
                    od.id AS odberatel_id,
                    od.nazev AS odberatel_nazev,
+                   od.email AS odberatel_email,   -- 🐛 v3.0.671 — hromadné odeslání DL hlásilo u všech chybí e-mail
                    md.nazev AS misto_nazev,
                    COALESCE(ag_pol.pocet, 0) AS pocet_polozek,
                    ag_fa.faktura_cisla,

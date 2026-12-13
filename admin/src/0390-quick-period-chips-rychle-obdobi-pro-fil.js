@@ -290,6 +290,14 @@ window.dlPregenerovatFakturu = async function(dlId, cisla) {
 };
 
 // Upravit existující dodací list
+// 🆕 v3.0.671 — faktura odeslaná e-mailem (faktury.odeslano_email = čas posledního odeslání)
+window.faOdeslanoZnacka = function(f) {
+  if (!f || !f.odeslano_email) return '';
+  const d = new Date(String(f.odeslano_email).replace(' ', 'T'));
+  const kdy = isNaN(d) ? '' : d.toLocaleString('cs-CZ', { day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `<span class="fa-odeslano" title="Odesláno e-mailem${kdy ? ' ' + esc(kdy) : ''}">✉️ odesláno</span>`;
+};
+
 window.upravitDodaciList = async function(id) {
   try {
     const dl = await api(`admin_dodaci_listy.php?id=${id}`);
@@ -471,7 +479,7 @@ async function renderFaktury(filters = {}, opts = {}) {
                 <td class="dt-date${f.stav_uhrady === 'po_splatnosti' ? ' dt-late' : ''}">${fmtDate(f.datum_splatnosti)}</td>
                 <td class="dt-opt" onclick="event.stopPropagation();">${zdrojFakturyBadge(f, true)}</td>
                 <td class="num dt-muted dt-opt dt-pol">${f.pocet_polozek || 0}</td>
-                <td class="dt-nowrap">${stavUhradyBadge(f.stav_uhrady)}</td>
+                <td class="dt-nowrap">${stavUhradyBadge(f.stav_uhrady)}${faOdeslanoZnacka(f)}</td>
                 <td class="num"><strong>${fmtDocCelkem(f)}</strong></td>
                 <td class="col-akce" onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
                   <span class="doc-badges-row" style="justify-content:flex-end">
@@ -512,7 +520,7 @@ async function renderFaktury(filters = {}, opts = {}) {
                 <input type="checkbox" ${sel ? 'checked' : ''} onchange="faToggleSelect(${f.id}, this.checked)" data-fa-check="${f.id}">
               </label>
               <div class="fa-card-cislo">${esc(f.cislo)}${upravenoDot(f.obsah_upraveno)}</div>
-              <div class="fa-card-stav">${stavUhradyBadge(f.stav_uhrady)}</div>
+              <div class="fa-card-stav">${stavUhradyBadge(f.stav_uhrady)}${faOdeslanoZnacka(f)}</div>
             </div>
             <div class="fa-card-odb" title="${esc(f.odberatel_nazev || '')}">${esc(f.odberatel_nazev || '—')}</div>
             <div class="fa-card-misto" title="${esc(misto)}">${misto ? '📍 ' + esc(misto) : '&nbsp;'}</div>

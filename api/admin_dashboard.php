@@ -166,7 +166,7 @@ $vyroba_zitra = $pdo->query("
 // Nedávné objednávky (s info o DL/FA + místě dodání)
 $nedavne = $pdo->query("
     SELECT o.id, o.cislo, o.stav, o.datum_objednani, o.datum_dodani, o.castka_celkem,
-           od.nazev AS odberatel,
+           od.nazev AS odberatel, od.email AS odberatel_email,   -- 🆕 v3.0.671 předvyplnění ✉️
            md.nazev AS misto_nazev,
            md.ulice AS misto_ulice,
            md.mesto AS misto_mesto,
@@ -220,7 +220,7 @@ if ($nedavneIds) {
 $nedavne_dl = $pdo->query("
     SELECT dl.id, dl.cislo, dl.objednavka_id, dl.datum_vystaveni, dl.datum_dodani,
            dl.castka_celkem, dl.fakturovano, dl.rucni,
-           od.nazev AS odberatel,
+           od.nazev AS odberatel, od.email AS odberatel_email,   -- 🆕 v3.0.671 předvyplnění ✉️
            md.nazev AS misto_nazev,
            md.ulice AS misto_ulice,
            md.mesto AS misto_mesto,
@@ -263,7 +263,7 @@ if ($nedavneDlIds) {
 $nedavne_fa = $pdo->query("
     SELECT f.id, f.cislo, f.datum_vystaveni, f.datum_splatnosti,
            f.castka_celkem, f.castka_uhrazeno, f.rucni, f.je_dobropis,
-           od.nazev AS odberatel,
+           od.nazev AS odberatel, od.email AS odberatel_email,   -- 🆕 v3.0.671 předvyplnění ✉️
            CASE
                -- 🐛 v3.0.644 — saldo včetně (i částečných) dobropisů
                WHEN f.castka_uhrazeno >= f.castka_celkem + $_dobSql THEN 'uhrazena'

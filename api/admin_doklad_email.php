@@ -3,14 +3,19 @@
  * Odeslání faktury / dodacího listu / objednávky e-mailem s PDF přílohou.
  *
  * POST { typ: 'fa'|'dl'|'obj', id: N, emails: ['x@y.cz', …], predmet?, zprava? }
- *   → vygeneruje PDF dokladu (přes existující doklady), připojí jako přílohu
- *   → odešle emailem na všechny adresy
- *   → vrátí { ok, odeslano, chyby, detail: [...] }
+ *   → 🆕 v3.0.671 vygeneruje SKUTEČNÉ PDF dokladu (_doklad_pdf_lib.php, server-side) a přiloží ho;
+ *     v těle je navíc odkaz na online náhled (faktura/DL platí 10 let, objednávka 1 rok)
+ *   → odešle e-mailem na všechny adresy
+ *   → vrátí { ok, odeslano, chyby, detail: [...], priloha, varovani? }; když neodešlo NIC → HTTP 502
  */
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/_admin_auth.php';
 require_once __DIR__ . '/_email_token.php';
 require_once __DIR__ . '/_i18n.php';   // 🌍 v3.0.640 — e-mail v jazyce odběratele (= jazyk dokladu)
+require_once __DIR__ . '/_mena_lib.php';        // 🆕 v3.0.671 — PDF příloha (měna dokladu)
+require_once __DIR__ . '/_schema_lib.php';
+require_once __DIR__ . '/_doklad_data_lib.php'; // 🆕 v3.0.671 — stejná data jako tiskový náhled
+require_once __DIR__ . '/_doklad_pdf_lib.php';  // 🆕 v3.0.671 — server-side PDF (tFPDF)
 cors_headers();
 require_admin();
 // 🐛 v3.0.644 — uvolni zámek session hned po ověření (dál se do ní nezapisuje). Dřív ho skript držel
@@ -94,7 +99,9 @@ try {
     }
 
     // 🔐 v2.9.164 — generuj signed token pro public e-mail link (vyhne se admin loginu pro odběratele)
-    $email_token = create_email_token($pdo, $typ, $id, 30);
+    // 🐛 v3.0.671 — dřív 30 dní → odkaz na fakturu po měsíci „nenalezeno". Faktura a DL jsou účetní
+    //   doklady (archivace 10 let), objednávka stačí rok. PDF je navíc v příloze.
+    $email_token = create_email_token($pdo, $typ, $id, $typ === 'obj' ? 365 : 3650);
     // 🐛 v3.0.644 — včetně podsložky instalace (dřív jen host → u instalace v podsložce odkaz 404)
     $pdf_url = app_public_url('api/' . $renderer . '?token=' . $email_token);
 } catch (Throwable $e) {
@@ -103,11 +110,27 @@ try {
 
 if ($predmet === '') $predmet = $default_predmet;
 
-// 🐛 v3.0.644 — PDF se tu NEgeneruje: renderery (faktura.php / dodaci_list.php) vrací HTML (tisk z prohlížeče),
-//   takže dřívější interní HTTP request na vlastní server byl k ničemu — a navíc s cookie admina čekal na zámek
-//   jeho session (vnitřní session_start vs. vnější request) až do 30s timeoutu → každé „Odeslat e-mailem"
-//   trvalo ≥30 s (hromadné odeslání minuty, za proxy 504). Zákazník dostane podepsaný odkaz na doklad.
+// 🆕 v3.0.671 — PDF se generuje PŘÍMO v PHP (_doklad_pdf_lib, tFPDF) ze stejných dat jako tiskový náhled —
+//   žádný interní HTTP request (ten ve v3.0.644 čekal na zámek session admina → 30s timeout).
+//   Když generování selže, e-mail odejde aspoň s odkazem (a UI to řekne).
 $pdf_content = null;
+$pdf_chyba = '';
+$_er = error_reporting();
+error_reporting($_er & ~E_DEPRECATED & ~E_USER_DEPRECATED);   // tFPDF/phpqrcode na PHP 8.2+ hlásí deprecated → nesmí do výstupu
+try {
+    ensure_dodaci_list_polozky_schema($pdo);
+    ensure_dodaci_listy_schema($pdo);
+    $pdfDoc = $typ === 'fa' ? doklad_pdf_faktura($pdo, $id)
+            : ($typ === 'dl' ? doklad_pdf_dodaci_list($pdo, $id) : doklad_pdf_objednavka($pdo, $id));
+    if ($pdfDoc && str_starts_with($pdfDoc['bytes'], '%PDF')) $pdf_content = $pdfDoc['bytes'];
+    else $pdf_chyba = 'PDF se nepodařilo sestavit';
+} catch (Throwable $e) {
+    error_log('doklad PDF (' . $typ . ' #' . $id . '): ' . $e->getMessage());
+    $pdf_chyba = 'PDF se nepodařilo vytvořit';
+} finally {
+    error_reporting($_er);
+}
+$nazev_souboru = preg_replace('/[^A-Za-z0-9._-]+/', '-', (string) (@iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $nazev_souboru) ?: $nazev_souboru));
 
 // === Sestavení emailu (multipart s PDF přílohou) ===
 function send_email_with_attachment(string $komu, string $predmet, string $html_telo, string $plain_telo, ?string $pdf_content, string $pdf_filename, string $from_email, string $from_name): bool {
@@ -173,12 +196,16 @@ $zprava_plain = $zprava ? $zprava . "\n\n" : '';
 // Předtím vždy říkalo "v příloze najdete PDF", i když fallback poslal jen odkaz → uživatel
 // dostal e-mail bez přílohy a bez odkazu, slepá ulička.
 $has_attachment = $pdf_content !== null;
+$odkaz_html = str_replace(htmlspecialchars($cislo), '<strong>' . htmlspecialchars($cislo) . '</strong>', htmlspecialchars(_t_lang($L, $vetaOdkaz, ['cislo' => $cislo])))
+      . ' <a href="' . htmlspecialchars($pdf_url) . '" style="color:#BA7517;font-weight:600;text-decoration:underline">' . htmlspecialchars($pdf_url) . '</a>';
+// 🆕 v3.0.671 — s přílohou: věta o příloze + i online odkaz (zákazník si doklad otevře i bez stahování)
 $intro_html = $has_attachment
     ? str_replace(htmlspecialchars($cislo), '<strong>' . htmlspecialchars($cislo) . '</strong>', htmlspecialchars(_t_lang($L, $vetaPriloha, ['cislo' => $cislo])))
+      . '<br><span style="font-size:13px;color:#666">' . $odkaz_html . '</span>'
     : str_replace(htmlspecialchars($cislo), '<strong>' . htmlspecialchars($cislo) . '</strong>', htmlspecialchars(_t_lang($L, $vetaOdkaz, ['cislo' => $cislo])))
       . ' <a href="' . htmlspecialchars($pdf_url) . '" style="color:#BA7517;font-weight:600;text-decoration:underline">' . htmlspecialchars($pdf_url) . '</a>';
 $intro_plain = $has_attachment
-    ? _t_lang($L, $vetaPriloha, ['cislo' => $cislo])
+    ? _t_lang($L, $vetaPriloha, ['cislo' => $cislo]) . "\n" . _t_lang($L, $vetaOdkaz, ['cislo' => $cislo]) . ' ' . $pdf_url
     : _t_lang($L, $vetaOdkaz, ['cislo' => $cislo]) . ' ' . $pdf_url;
 
 $html_telo = '
@@ -203,21 +230,44 @@ $odeslano = 0;
 $chyby = 0;
 $detail = [];
 
+$varovani = [];
 foreach ($emails as $email) {
+    $GLOBALS['appek_mail_posledni'] = null;
     $ok = send_email_with_attachment($email, $predmet, $html_telo, $plain_telo, $pdf_content, $nazev_souboru, $firma_email, $firma_nazev);
+    $cesta = $GLOBALS['appek_mail_posledni'] ?? null;
     if ($ok) {
         $odeslano++;
         $detail[] = ['email' => $email, 'stav' => 'odesláno'];
+        // 🆕 v3.0.671 — SMTP selhalo a zprávu poslal záložní mail() hostingu → může skončit ve spamu
+        if (is_array($cesta) && ($cesta['cesta'] ?? '') === 'smtp_fallback') {
+            $varovani[] = 'SMTP selhalo (' . mb_substr((string) ($cesta['chyba'] ?? ''), 0, 160) . ') — odesláno náhradní cestou hostingu, může skončit ve spamu. Zkontrolujte Nastavení → Notifikace → SMTP.';
+        }
     } else {
         $chyby++;
-        $detail[] = ['email' => $email, 'stav' => 'chyba'];
+        $detail[] = ['email' => $email, 'stav' => 'chyba', 'chyba' => is_array($cesta) ? mb_substr((string) ($cesta['chyba'] ?? ''), 0, 200) : ''];
+    }
+}
+if ($pdf_chyba !== '') $varovani[] = $pdf_chyba . ' — odešel jen odkaz na doklad.';
+
+// 🆕 v3.0.671 — faktura: datum (posledního) odeslání e-mailem (sloupec existoval, nikdo ho nezapisoval)
+if ($typ === 'fa' && $odeslano > 0) {
+    try {
+        $pdo->prepare("UPDATE faktury SET odeslano_email = NOW() WHERE id = :id")->execute(['id' => $id]);
+    } catch (Throwable $e) {
+        try {
+            $pdo->exec("ALTER TABLE faktury ADD COLUMN IF NOT EXISTS odeslano_email DATETIME NULL");
+            $pdo->prepare("UPDATE faktury SET odeslano_email = NOW() WHERE id = :id")->execute(['id' => $id]);
+        } catch (Throwable $e2) { error_log('faktury.odeslano_email: ' . $e2->getMessage()); }
     }
 }
 
+// 🐛 v3.0.671 — nic neodešlo = chyba (HTTP 502), ne 200 s ok:false (UI pak hlásilo „odesláno")
 json_response([
     'ok'       => $odeslano > 0,
     'odeslano' => $odeslano,
     'chyby'    => $chyby,
     'detail'   => $detail,
     'priloha'  => $pdf_content ? 'PDF přiloženo' : 'BEZ přílohy (jen odkaz)',
-]);
+    'varovani' => $varovani,
+    'error'    => $odeslano > 0 ? null : 'E-mail se nepodařilo odeslat' . (($detail[0]['chyba'] ?? '') !== '' ? ': ' . $detail[0]['chyba'] : '') . '. Zkontrolujte Nastavení → Notifikace → SMTP.',
+], $odeslano > 0 ? 200 : 502);

@@ -8,7 +8,7 @@ window.otevritOdeslatEmailem = function(typ, id, cislo, defaultEmail = '') {
   openModal(`✉️ Odeslat ${typLabel} emailem`, `
     <div style="background:var(--surface-2);border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:14px">
       <strong>${esc(typLabelVelky)} ${esc(cislo)}</strong>
-      <div style="font-size:12px;color:var(--text-3);margin-top:2px">PDF dokladu bude přiloženo k emailu</div>
+      <div style="font-size:12px;color:var(--text-3);margin-top:2px">PDF dokladu bude přiloženo k e-mailu (+ odkaz na online náhled)</div>
     </div>
 
     <div class="form-row">
@@ -69,9 +69,14 @@ window.odeslatDokladEmailem = async function(typ, id) {
       method: 'POST',
       body: { typ, id, emails, predmet, zprava },
     });
-    const msg = `✓ Odesláno: ${r.odeslano}\n${r.chyby > 0 ? '✗ Chyby: ' + r.chyby + '\n' : ''}${r.priloha || ''}`;
+    // 🐛 v3.0.671 — dřív „✓ Odesláno: 0" i při selhání; teď server při nulovém odeslání vrací 502 (→ catch)
+    const chybne = (r.detail || []).filter(x => x.stav !== 'odesláno').map(x => '✗ ' + x.email + (x.chyba ? ' — ' + x.chyba : ''));
+    const msg = `✓ Odesláno: ${r.odeslano}×` + (chybne.length ? '\n' + chybne.join('\n') : '')
+      + `\n${r.priloha === 'PDF přiloženo' ? '📎 PDF v příloze' : '⚠️ Bez přílohy (jen odkaz)'}`
+      + ((r.varovani || []).length ? '\n\n⚠️ ' + r.varovani.join('\n⚠️ ') : '');
     alert(msg);
     closeModal();
+    if (typ === 'fa' && state.current === 'faktury') { try { navigate('faktury'); } catch (_) {} }
   } catch (e) {
     alert('Chyba odeslání: ' + e.message);
     if (btn) { btn.disabled = false; btn.textContent = origText; }

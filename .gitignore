@@ -46,3 +46,7 @@ api/.license-state.json
 api/.heartbeat-last
 api/.license-attempt.json
 api/.check-install-key
+
+# 🆕 v3.0.671 — mail sink: celé testovací zprávy (.eml) — runtime, nikdy do gitu
+api/.mail-sink
+api/.mail-sink-msgs/

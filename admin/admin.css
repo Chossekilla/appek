@@ -283,3 +283,8 @@ html body #content .sur-cat-btn > span:not(:first-child):not([class*=count]):not
 .doc-badge.uctenka{background:linear-gradient(135deg,#eef2ff,#e0e7ff);border:1px solid #6366f1;color:#312e81;cursor:pointer;font-family:inherit;font-weight:600}
 .doc-badge.uctenka:hover{filter:brightness(.97)}
 html.theme-dark .doc-badge.uctenka,html.dark .doc-badge.uctenka{background:#312e8133;color:#c7d2fe}
+
+/* 🆕 v3.0.671 — faktura odeslaná e-mailem (vedle stavu úhrady) */
+.fa-odeslano{display:inline-flex;align-items:center;gap:3px;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;background:#eef2ff;color:#3730a3;border:1px solid #c7d2fe;vertical-align:middle}
+html.theme-dark .fa-odeslano,html.dark .fa-odeslano{background:rgba(99,102,241,.18);color:#c7d2fe;border-color:rgba(129,140,248,.4)}
+.fa-card-stav .fa-odeslano{margin-left:0;margin-top:4px}

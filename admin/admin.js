@@ -5210,7 +5210,15 @@ function recentRowIcons(type, row) {
     <span class="recent-icons">
       ${recentIcon(dlUrl, '📃', 'DL', 'dl')}
       ${recentIcon(faUrl, '💰', 'FA', 'fa')}
-      <button type="button" class="recent-icon-btn recent-icon-email" title="Odeslat emailem (PDF v příloze)" onclick="event.stopPropagation();otevritOdeslatEmailem('${type}', ${row.id}, '${cisloEsc}', '${emailEsc}')"><span class="recent-icon-em">✉️</span></button>
+      ${(() => {
+        // 🆕 v3.0.671 — anonymní zákazník pokladny (POS Walk-in) nemá e-mail ani adresu → ✉️ neaktivní (jako 🔁);
+        //   u objednávky ✉️ posílá OBJEDNÁVKU (DL/fakturu pošlete z jejich řádku nebo detailu)
+        const anon = (row.odberatel_typ === 'pos_walkin' || (row.odberatel ?? row.odberatel_nazev) === 'POS Walk-in') && !row.odberatel_email;
+        const co = type === 'fa' ? (parseInt(row.je_dobropis, 10) === 1 ? 'dobropis' : 'fakturu') : (type === 'dl' ? 'dodací list' : 'objednávku');
+        return anon
+          ? `<span class="recent-icon-btn recent-icon-email disabled" title="Anonymní zákazník pokladny nemá e-mail — doklad mu vytiskněte (účtenka)"><span class="recent-icon-em">✉️</span></span>`
+          : `<button type="button" class="recent-icon-btn recent-icon-email" title="Odeslat ${co} e-mailem (PDF v příloze)" onclick="event.stopPropagation();otevritOdeslatEmailem('${type}', ${row.id}, '${cisloEsc}', '${emailEsc}')"><span class="recent-icon-em">✉️</span></button>`;
+      })()}
       ${lzeZnovuObjednat(type, row)
         ? `<button type="button" class="recent-icon-btn recent-icon-reorder" title="Znovu objednat (vytvořit novou objednávku)" onclick="event.stopPropagation();noOpakovatZeZdroje('${type}', ${row.id})"><span class="recent-icon-em">🔁</span></button>`
         : `<span class="recent-icon-btn recent-icon-reorder disabled" title="${type === 'fa' && parseInt(row.je_dobropis, 10) === 1 ? 'Dobropis nelze objednat znovu' : 'Nelze objednat znovu (anonymní zákazník pokladny)'}"><span class="recent-icon-em">🔁</span></span>`}
@@ -11989,6 +11997,27 @@ window.dlBulkVystavitFakturu = async function() {
   }
 };
 
+// 🆕 v3.0.671 — společné hromadné odeslání dokladů: počítá jen skutečně odeslané, sbírá důvody chyb a varování
+window._dokladyBulkOdeslat = async function(typ, doklady, zprava) {
+  let ok = 0, sPdf = 0;
+  const chyby = [], varovani = new Set();
+  for (const d of doklady) {
+    try {
+      const r = await api('admin_doklad_email.php', {
+        method: 'POST',
+        body: { typ, id: d.id, emails: [d.email], predmet: '', zprava },
+      });
+      if (r && r.ok && r.odeslano > 0) { ok++; if (r.priloha === 'PDF přiloženo') sPdf++; }
+      else chyby.push(`${d.cislo}: ${(r && r.error) || 'neodesláno'}`);
+      (r && r.varovani || []).forEach(x => varovani.add(x));
+    } catch (e) { chyby.push(`${d.cislo}: ${e.message}`); }
+  }
+  let txt = `✓ Odesláno: ${ok} z ${doklady.length}` + (ok ? ` (📎 PDF v příloze: ${sPdf})` : '');
+  if (chyby.length) txt += `\n\n✗ Neodesláno (${chyby.length}):\n` + chyby.slice(0, 8).join('\n') + (chyby.length > 8 ? `\n… a ${chyby.length - 8} dalších` : '');
+  if (varovani.size) txt += '\n\n⚠️ ' + [...varovani].join('\n⚠️ ');
+  return txt;
+};
+
 window.dlBulkOdeslatEmailem = function() {
   const ids = [...(state._dlSelected || [])];
   if (ids.length === 0) return alert('Nejprve vyber dodací listy.');
@@ -12026,17 +12055,9 @@ window.dlBulkOdeslatEmailemProvest = async function() {
   if (vybrane.length === 0) return alert('Žádný z vybraných DL nemá e-mail odběratele.');
   const btn = document.querySelector('.modal-card .btn-green');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Odesílám…'; }
-  let ok = 0, chyby = 0;
-  for (const d of vybrane) {
-    try {
-      await api('admin_doklad_email.php', {
-        method: 'POST',
-        body: { typ: 'dl', id: d.id, emails: [d.odberatel_email], predmet: '', zprava },
-      });
-      ok++;
-    } catch (e) { chyby++; }
-  }
-  alert(t('confirm_send_finished', { ok, chyby_text: chyby > 0 ? `\n✗ Chyby: ${chyby}` : '' }));
+  // 🐛 v3.0.671 — počítej jen skutečně odeslané (dřív ok++ i při selhání SMTP) + ukaž proč selhalo
+  const v = await _dokladyBulkOdeslat('dl', vybrane.map(d => ({ id: d.id, cislo: d.cislo, email: d.odberatel_email })), zprava);
+  alert(v);
   closeModal();
 };
 
@@ -12078,17 +12099,9 @@ window.faBulkOdeslatEmailemProvest = async function() {
   if (vybrane.length === 0) return alert('Žádná z vybraných faktur nemá e-mail odběratele.');
   const btn = document.querySelector('.modal-card .btn-green');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Odesílám…'; }
-  let ok = 0, chyby = 0;
-  for (const f of vybrane) {
-    try {
-      await api('admin_doklad_email.php', {
-        method: 'POST',
-        body: { typ: 'fa', id: f.id, emails: [f.odberatel_email], predmet: '', zprava },
-      });
-      ok++;
-    } catch (e) { chyby++; }
-  }
-  alert(t('confirm_send_finished', { ok, chyby_text: chyby > 0 ? `\n✗ Chyby: ${chyby}` : '' }));
+  const v = await _dokladyBulkOdeslat('fa', vybrane.map(f => ({ id: f.id, cislo: f.cislo, email: f.odberatel_email })), zprava);
+  alert(v);
+  if (state.current === 'faktury') { try { navigate('faktury'); } catch (_) {} }
   closeModal();
 };
 
@@ -12603,6 +12616,14 @@ window.dlPregenerovatFakturu = async function(dlId, cisla) {
 };
 
 // Upravit existující dodací list
+// 🆕 v3.0.671 — faktura odeslaná e-mailem (faktury.odeslano_email = čas posledního odeslání)
+window.faOdeslanoZnacka = function(f) {
+  if (!f || !f.odeslano_email) return '';
+  const d = new Date(String(f.odeslano_email).replace(' ', 'T'));
+  const kdy = isNaN(d) ? '' : d.toLocaleString('cs-CZ', { day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `<span class="fa-odeslano" title="Odesláno e-mailem${kdy ? ' ' + esc(kdy) : ''}">✉️ odesláno</span>`;
+};
+
 window.upravitDodaciList = async function(id) {
   try {
     const dl = await api(`admin_dodaci_listy.php?id=${id}`);
@@ -12784,7 +12805,7 @@ async function renderFaktury(filters = {}, opts = {}) {
                 <td class="dt-date${f.stav_uhrady === 'po_splatnosti' ? ' dt-late' : ''}">${fmtDate(f.datum_splatnosti)}</td>
                 <td class="dt-opt" onclick="event.stopPropagation();">${zdrojFakturyBadge(f, true)}</td>
                 <td class="num dt-muted dt-opt dt-pol">${f.pocet_polozek || 0}</td>
-                <td class="dt-nowrap">${stavUhradyBadge(f.stav_uhrady)}</td>
+                <td class="dt-nowrap">${stavUhradyBadge(f.stav_uhrady)}${faOdeslanoZnacka(f)}</td>
                 <td class="num"><strong>${fmtDocCelkem(f)}</strong></td>
                 <td class="col-akce" onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
                   <span class="doc-badges-row" style="justify-content:flex-end">
@@ -12825,7 +12846,7 @@ async function renderFaktury(filters = {}, opts = {}) {
                 <input type="checkbox" ${sel ? 'checked' : ''} onchange="faToggleSelect(${f.id}, this.checked)" data-fa-check="${f.id}">
               </label>
               <div class="fa-card-cislo">${esc(f.cislo)}${upravenoDot(f.obsah_upraveno)}</div>
-              <div class="fa-card-stav">${stavUhradyBadge(f.stav_uhrady)}</div>
+              <div class="fa-card-stav">${stavUhradyBadge(f.stav_uhrady)}${faOdeslanoZnacka(f)}</div>
             </div>
             <div class="fa-card-odb" title="${esc(f.odberatel_nazev || '')}">${esc(f.odberatel_nazev || '—')}</div>
             <div class="fa-card-misto" title="${esc(misto)}">${misto ? '📍 ' + esc(misto) : '&nbsp;'}</div>
@@ -13746,7 +13767,7 @@ window.otevritOdeslatEmailem = function(typ, id, cislo, defaultEmail = '') {
   openModal(`✉️ Odeslat ${typLabel} emailem`, `
     <div style="background:var(--surface-2);border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:14px">
       <strong>${esc(typLabelVelky)} ${esc(cislo)}</strong>
-      <div style="font-size:12px;color:var(--text-3);margin-top:2px">PDF dokladu bude přiloženo k emailu</div>
+      <div style="font-size:12px;color:var(--text-3);margin-top:2px">PDF dokladu bude přiloženo k e-mailu (+ odkaz na online náhled)</div>
     </div>
 
     <div class="form-row">
@@ -13807,9 +13828,14 @@ window.odeslatDokladEmailem = async function(typ, id) {
       method: 'POST',
       body: { typ, id, emails, predmet, zprava },
     });
-    const msg = `✓ Odesláno: ${r.odeslano}\n${r.chyby > 0 ? '✗ Chyby: ' + r.chyby + '\n' : ''}${r.priloha || ''}`;
+    // 🐛 v3.0.671 — dřív „✓ Odesláno: 0" i při selhání; teď server při nulovém odeslání vrací 502 (→ catch)
+    const chybne = (r.detail || []).filter(x => x.stav !== 'odesláno').map(x => '✗ ' + x.email + (x.chyba ? ' — ' + x.chyba : ''));
+    const msg = `✓ Odesláno: ${r.odeslano}×` + (chybne.length ? '\n' + chybne.join('\n') : '')
+      + `\n${r.priloha === 'PDF přiloženo' ? '📎 PDF v příloze' : '⚠️ Bez přílohy (jen odkaz)'}`
+      + ((r.varovani || []).length ? '\n\n⚠️ ' + r.varovani.join('\n⚠️ ') : '');
     alert(msg);
     closeModal();
+    if (typ === 'fa' && state.current === 'faktury') { try { navigate('faktury'); } catch (_) {} }
   } catch (e) {
     alert('Chyba odeslání: ' + e.message);
     if (btn) { btn.disabled = false; btn.textContent = origText; }
