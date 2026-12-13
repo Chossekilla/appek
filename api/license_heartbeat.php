@@ -18,6 +18,8 @@
  *   {"auto":1} posílá časovač zamčené pokladny) 1× za 110 s; pokus se zapíše i při nedostupném dodavateli.
  *   Odpověď „throttled" nese aktuální stav zámků (full_lock / enforce_ok / pos_lock) — odemčení z jiného
  *   zařízení se tak pozná hned. Endpoint sám jen ověří, kdo smí volat.
+ * 🐛 v3.0.666 (R2) — bez plného admina (ne-admin role, PIN pokladna) jen z kanonické nebo lokální adresy, jinak bez
+ *   dodavatele (foreign_host / host_unknown). Plný admin beze změny.
  */
 
 require_once __DIR__ . '/config.php';
@@ -57,12 +59,29 @@ if (($ctx['role'] ?? '') !== 'admin') {
 $in = json_decode((string) file_get_contents('php://input'), true);
 $auto = is_array($in) && !empty($in['auto']);   // časovač zamčené pokladny → delší throttle
 
+// 🐛 v3.0.666 (R2) — bez PLNÉHO admina (ne-admin role, PIN pokladna — i u účtu s rolí admin) se dodavatel volá jen
+//   z kanonické adresy instalace nebo z lokální / LAN adresy (license_gate_host — stejně jako brána pokladny, F1/R3).
+//   Dřív install_url i otisk z hlavičky Host požadavku: pokladní na alias adrese (zámek pokladny ji navíc ověřuje sám
+//   — ping stanice 402 → licenseRecheck v pos.js, časovač po 120 s) → 3 neshody otisku u dodavatele = licence zamčená
+//   na 90 dní. Z cizí adresy jen stav z posledního ověření + rada (foreign_host / host_unknown), HTTP 200.
+//   Plný admin beze změny — hlavička Host požadavku (otázka politiky pro uživatele, viz report 3.0.666).
+$plnyAdmin = ($ctx['role'] ?? '') === 'admin' && empty($_SESSION['pos_only_user']);
+$gateHost = null;
+if (!$plnyAdmin) {
+    $gateHost = license_gate_host();
+    if ($gateHost === '') {
+        session_write_close();
+        echo json_encode(license_recheck_snapshot(license_gate_refusal(), null), JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+}
+
 // 🆕 v3.0.652 — session už nepotřebujeme → uvolni její zámek HNED. Volání dodavatele trvá až 10 s
 //   (timeout) a souborová session by po tu dobu blokovala ostatní požadavky téhož admina — teď nově
 //   i na LAN bez internetu, kde se dřív heartbeat vůbec neposílal.
 session_write_close();
 
-$res = license_recheck($auto, $ctx);
+$res = license_recheck($auto, $ctx, $gateHost);
 if (isset($res['_http'])) {
     http_response_code((int) $res['_http']);
     unset($res['_http']);

@@ -208,6 +208,9 @@ if (!Date.prototype.toYMD) Object.defineProperty(Date.prototype, 'toYMD', { conf
     if (!lic) return 'Zkoušeno v ' + hm(Date.now()) + ' — server nedostupný.';
     const at = lic.checked_at ? lic.checked_at * 1000 : Date.now();
     if (lic.status === 'disabled') return 'Ověřování licence je na této instalaci vypnuté.';
+    // 🆕 v3.0.666 (R2/R3) — pokladní bez plného admina: z cizí adresy / bez ověřené hlavní adresy se dodavatel nevolá
+    if (lic.status === 'foreign_host') return 'Z této adresy pokladna licenci u dodavatele neověřuje — otevřete ji na hlavní adrese instalace, nebo ať se přihlásí administrátor.';
+    if (lic.status === 'host_unknown') return 'Hlavní adresa instalace zatím není ověřená — správce se musí jednou přihlásit do administrace na hlavní adrese, pak se pokladna po zaplacení odemkne sama.';
     if (lic.status === 'throttled') {
       if (lic.busy) return 'Licence se právě ověřuje z jiného zařízení — výsledek za pár sekund.';
       const prev = lic.last_status === 'unreachable' ? 'Zkoušeno v ' + hm(at) + ' — server nedostupný.'

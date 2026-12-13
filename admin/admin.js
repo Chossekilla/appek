@@ -1379,7 +1379,8 @@ async function triggerLicenseHeartbeatIfDue(force) {
     // Spusť real heartbeat
     const r = await api('license_heartbeat.php', { method: 'POST', body: '{}' });
     // 🐛 v3.0.655 (L2) — nedostupný dodavatel (offline) ≠ ověřeno: datum se neuloží → zkusí se při příštím načtení
-    if (r && r.status !== 'throttled' && r.status !== 'unreachable') { try { localStorage.setItem(HB_KEY, today); } catch (e) {} }
+    //   🐛 v3.0.666 (R2) — ani když server dodavatele z této adresy nevolal (ne-admin na cizí / neověřené adrese)
+    if (r && !['throttled', 'unreachable', 'foreign_host', 'host_unknown'].includes(r.status)) { try { localStorage.setItem(HB_KEY, today); } catch (e) {} }
     if (r && r.status === 'pirate') {
       renderPirateNagBanner(r);
     } else if (r && r.status === 'superseded') {
@@ -1433,6 +1434,8 @@ function _licenseLockNote(r, manual) {
   if (!r || r.status === 'unreachable') return 'Nepodařilo se spojit s licenčním serverem (offline?) — platbu teď nejde ověřit. Zkontrolujte připojení k internetu a zkuste to znovu.';
   if (r.status === 'throttled') return r.message || 'Ověření proběhlo před chvílí — zkuste to za minutu.';
   if (r.status === 'disabled') return 'Ověřování licence je na této lokální instalaci vypnuté (APPEK_HEARTBEAT_DISABLED).';
+  // 🐛 v3.0.666 (R2) — ne-admin z cizí / neověřené adresy: server dodavatele nevolal → ne „nezaplaceno", ale rada z odpovědi
+  if (r.status === 'foreign_host' || r.status === 'host_unknown') return r.message || 'Z této adresy se licence u dodavatele neověřuje.';
   if (r.status === 'superseded' || r.key_superseded) return 'Používáte starý licenční klíč — dodavatel vydal nový. Vložte ho níže.';
   return manual ? 'Platba zatím nebyla potvrzena (nezaplaceno). Pokud jste právě zaplatili, zkuste to za chvíli znovu.' : '';
 }

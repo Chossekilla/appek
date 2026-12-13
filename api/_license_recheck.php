@@ -23,6 +23,16 @@
  *   F3 — chyba ověření: detail jen do error_log s kódem (license_recheck_error), ven obecná hláška + kód.
  *   F4 — bez volání curl_close (od PHP 8.0 nic nedělá, od 8.5 deprecated → obsluha chyb pokladny z toho dělala 500).
  *   Throttle — pokus se zapíše PŘED voláním dodavatele; brána bez zamčeného a zapsaného záznamu dodavatele nevolá.
+ *
+ * 🐛 v3.0.666 (nezávislá kontrola 3.0.660):
+ *   R1 — kanonický host = ok_host (dodavatel na něj navázal otisk), APP_URL jen záloha, dokud ok_host není; ok_host
+ *        zapíše jen heartbeat s otiskem z veřejné adresy (ne LAN).
+ *   R2 — license_heartbeat.php bez plného admina (ne-admin role, PIN pokladna) volá dodavatele jen z kanonické nebo
+ *        lokální adresy (license_gate_host) — dřív otisk z hlavičky Host i pro pokladní → neshody → zámek na 90 dní.
+ *        Plný admin beze změny (otázka politiky pro uživatele).
+ *   R3 — lokální / LAN adresa bránou projde (dev heartbeat bez otisku); neznámá kanonická adresa = rada
+ *        „správce se musí jednou přihlásit" (license_gate_refusal → host_unknown).
+ *   R4 — APP_URL s diakritikou (IDN) → punycode přes idn_to_ascii (bez intl rozhoduje ok_host).
  */
 
 require_once __DIR__ . '/config.php';
@@ -75,13 +85,15 @@ function license_recheck_snapshot(array $res, ?array $attempt): array {
 /**
  * Ověření licence s throttlem per instalace. $auto = automatický pokus (časovač zamčené pokladny).
  * $ctx = přihlášený uživatel (jen kvůli admin_email v payloadu) nebo null.
- * $gateHost = volá brána pokladny bez přihlášení (🐛 v3.0.660) s KANONICKÝM hostem (license_gate_canonical_host):
- *   adresa pro dodavatele se bere z něj, ne z hlavičky Host, a dodavatel se zavolá JEN se zamčeným a předem zapsaným
- *   záznamem pokusu (fail-closed). null = přihlášená cesta (license_heartbeat.php) — beze změny, ověří i bez záznamu.
+ * $gateHost = adresa pro dodavatele z license_gate_host() (kanonický host, nebo lokální adresa — 🐛 v3.0.666 R3), ne
+ *   surová hlavička Host. Posílá ji brána pokladny bez přihlášení (🐛 v3.0.660, $ctx = null) — ta zavolá dodavatele
+ *   JEN se zamčeným a předem zapsaným záznamem pokusu (fail-closed) — a od 3.0.666 (R2) i license_heartbeat.php pro
+ *   přihlášeného bez plného admina (ne-admin role, PIN pokladna; s $ctx → bez fail-closed, throttle jako dřív).
+ *   null = plný admin (license_heartbeat.php) — beze změny: hlavička Host požadavku, ověří i bez záznamu.
  * Vrací odpověď pro klienta; při chybě serveru obsahuje '_http' => 500 (volající ho odebere).
  */
 function license_recheck(bool $auto, ?array $ctx, ?string $gateHost = null): array {
-    $gate = $gateHost !== null;
+    $gate = $gateHost !== null && $ctx === null;   // brána pokladny bez přihlášení → fail-closed (viz níž)
     // vypnutý heartbeat (lokální vývoj) — dodavatel se nevolá, není co throttlovat
     if (license_heartbeat_disabled()) return license_recheck_snapshot(license_heartbeat_run($ctx, $gateHost), null);
 
@@ -192,7 +204,8 @@ function license_heartbeat_run(?array $ctx, ?string $gateHost = null): array {
         $appVersion = defined('APP_VERSION')      ? APP_VERSION : '';
         $phpVersion = PHP_VERSION;
 
-        // 🐛 v3.0.660 (F1) — z brány kanonický host (APP_URL / ok_host), nikdy surová hlavička Host požadavku bez přihlášení
+        // 🐛 v3.0.660 (F1) — z brány kanonický host (ok_host / APP_URL), nikdy surová hlavička Host požadavku bez přihlášení;
+        //   🐛 v3.0.666 (R2/R3) — totéž pro přihlášeného bez plného admina, z LAN lokální adresa (dev heartbeat bez otisku)
         $host = $gateHost ?? ($_SERVER['HTTP_HOST'] ?? gethostname());
         $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
         $installUrl = $scheme . '://' . $host;
@@ -350,12 +363,15 @@ function license_heartbeat_run(?array $ctx, ?string $gateHost = null): array {
             'last_check'  => time(),
         ];
         // 🆕 v3.0.660 (F1) — host, ze kterého dodavatel naposledy PŘIJAL otisk a adresu (status ok / superseded) = kanonický
-        //   host brány pokladny, když chybí APP_URL (license_gate_canonical_host). Odpověď „pirate" (neshoda otisku,
-        //   cizí doména, zámek…) ho nemění; heartbeat z lokální / LAN adresy nepřepíše dřív uložený veřejný host.
+        //   host brány pokladny (license_gate_canonical_host; 🐛 v3.0.666 R1 — má přednost před APP_URL, otisk je vázaný
+        //   na něj). Odpověď „pirate" (neshoda otisku, cizí doména, zámek…) ho nemění.
+        // 🐛 v3.0.666 (R1) — zapíše ho JEN heartbeat s otiskem z veřejné adresy: dev heartbeat (lokální / LAN adresa) otisk
+        //   nenese, dodavatel tedy adresu neověřil — dřív z LAN při prázdném ok_host vznikl „kanonický" 192.168.x a brána
+        //   pak odmítala veřejnou doménu.
         $okHost = (string) ($prevState['ok_host'] ?? '');
         $hostNow = license_host_norm((string) ($gateHost ?? ($_SERVER['HTTP_HOST'] ?? '')));
-        if ($hostNow !== '' && in_array((string) ($vendorReply['status'] ?? ''), ['ok', 'superseded'], true)
-            && !($devHost && $okHost !== '' && !license_host_is_local($okHost))) {
+        if (!$devHost && $hostNow !== '' && !license_host_is_local($hostNow)
+            && in_array((string) ($vendorReply['status'] ?? ''), ['ok', 'superseded'], true)) {
             $okHost = $hostNow;
         }
         $validity['ok_host'] = $okHost !== '' ? $okHost : null;
@@ -482,6 +498,8 @@ function license_pos_lock_status_line(array $res): string {
     if ($status === 'disabled') return 'Ověřování licence je na této instalaci vypnuté.';
     // 🆕 v3.0.660 — brána dodavatele nevolala: cizí adresa (F1) / záznam pokusu nejde zamknout nebo zapsat (fail-closed)
     if ($status === 'foreign_host') return 'Z této adresy pokladna licenci u dodavatele neověřuje — otevřete ji na hlavní adrese instalace, nebo ať se přihlásí administrátor.';
+    // 🆕 v3.0.666 (R3) — kanonická adresa neznámá: dodavatel žádnou nepotvrdil (ok_host) a APP_URL není zadaná
+    if ($status === 'host_unknown') return 'Hlavní adresa instalace zatím není ověřená — správce se musí jednou přihlásit do administrace na hlavní adrese, pak se pokladna po zaplacení odemkne sama.';
     if ($status === 'record_failed') return 'Licenci teď z pokladny nejde ověřit — zkuste to za chvíli, nebo ať se přihlásí administrátor.';
     if ($status === 'throttled') {
         if (!empty($res['busy'])) return 'Licence se právě ověřuje z jiného zařízení — výsledek za pár sekund.';
@@ -497,34 +515,65 @@ function license_pos_lock_status_line(array $res): string {
 
 /**
  * 🆕 v3.0.660 (F1) — kanonický host instalace pro bránu pokladny, normalizovaný jako otisk (license_host_norm):
- *   host z APP_URL zadaného v config.local.php (výchozí port schématu se vynechá — prohlížeč ho v Host neposílá);
- *   jinak host, ze kterého dodavatel naposledy přijal otisk (ok_host ve stavu licence, zapisuje license_heartbeat_run);
- *   jinak '' = neznámý → brána dodavatele nevolá.
+ * 🐛 v3.0.666 (R1) — 1. host, ze kterého dodavatel naposledy PŘIJAL otisk (ok_host ve stavu licence, zapisuje
+ *   license_heartbeat_run jen z veřejné adresy): otisk je vázaný na něj. Dřív měl přednost APP_URL — když mířil na jinou
+ *   adresu téže instalace, než na jakou dodavatel otisk navázal, brána z ní posílala nesedící otisk → 3 neshody = zámek
+ *   na 90 dní. Lokální ok_host (zapsaný z LAN verzí 3.0.660–3.0.665) se ignoruje.
+ *   2. Záloha, dokud dodavatel žádnou adresu nepotvrdil: host z APP_URL zadaného v config.local.php (výchozí port
+ *   schématu se vynechá — prohlížeč ho v Host neposílá). 🐛 R4 — doména s diakritikou (kavárna.cz) se převede na
+ *   punycode (xn--…) jako v hlavičce Host z prohlížeče; bez rozšíření intl se APP_URL s diakritikou nepoužije (dřív
+ *   normalizace diakritiku smazala → „kavrna.cz" neseděl nikdy) a platí ok_host.
+ *   3. Jinak '' = neznámý → brána dodavatele z veřejné adresy nevolá („správce se musí jednou přihlásit").
  */
 function license_gate_canonical_host(): string {
+    $st = license_state_load();
+    $ok = empty($st['tampered']) ? license_host_norm((string) ($st['ok_host'] ?? '')) : '';
+    if ($ok !== '' && !license_host_is_local($ok)) return $ok;
     if (defined('APP_URL_EXPLICIT') && APP_URL_EXPLICIT && defined('APP_URL')) {
         $u = parse_url((string) APP_URL);
         $h = is_array($u) ? (string) ($u['host'] ?? '') : '';
+        if ($h !== '' && preg_match('/[^\x21-\x7e]/', $h)) {
+            $h = function_exists('idn_to_ascii') ? (string) @idn_to_ascii($h) : '';   // PHP ≥ 7.4: výchozí varianta UTS #46
+        }
         if ($h !== '') {
             $port = (int) ($u['port'] ?? 0);
             $def = strtolower((string) ($u['scheme'] ?? '')) === 'https' ? 443 : 80;
             return license_host_norm($h . ($port > 0 && $port !== $def ? ':' . $port : ''));
         }
     }
-    $st = license_state_load();
-    return empty($st['tampered']) ? license_host_norm((string) ($st['ok_host'] ?? '')) : '';
+    return '';
 }
 
 /**
- * 🆕 v3.0.660 (F1) — smí brána pokladny (bez přihlášení) z adresy tohoto požadavku volat dodavatele? Jen když hlavička
- *   Host po normalizaci otisku PŘESNĚ odpovídá kanonickému hostu („firma.cz:443" ≠ „firma.cz", alias ≠ hlavní doména).
- *   Vrací kanonický host (adresa pro dodavatele se pak bere z něj), jinak '' = dodavatele nevolat. Otisk z hlavičky
- *   Host je při shodě stejný jako z kanonické adresy (stejná normalizace) — nic z cizí hlavičky Host k dodavateli nejde.
+ * 🆕 v3.0.660 (F1) — smí se z adresy tohoto požadavku bez plného admina (brána pokladny bez přihlášení, od 3.0.666 i
+ *   přihlášený ne-admin / PIN pokladna — R2) volat dodavatele? Vrací adresu pro dodavatele, nebo '' = dodavatele nevolat:
+ * - hlavička Host po normalizaci otisku PŘESNĚ = kanonický host („firma.cz:443" ≠ „firma.cz", alias ≠ hlavní doména)
+ *   → kanonický host. Otisk z hlavičky Host je pak stejný jako z kanonické adresy (stejná normalizace).
+ * - 🐛 v3.0.666 (R3) — lokální / LAN adresa (tablet na http://192.168.x, kasa.local, „www.kasa") → ta adresa: heartbeat
+ *   z ní je dev (bez otisku, jen platnost — stav zámku nemění, L6), nic nezamkne, a po zaplacení se pokladna odemkne
+ *   i z LAN (3.0.660 ji odmítla, ač to nic nechránilo). Hlavička Host jen v čistém tvaru (zachová [IPv6]:port, podle
+ *   kterého dodavatel adresu pozná jako lokální), jinak normalizovaná.
  */
 function license_gate_host(): string {
-    $canon = license_gate_canonical_host();
     $cur = license_host_norm((string) ($_SERVER['HTTP_HOST'] ?? ''));
-    return ($canon !== '' && $cur !== '' && hash_equals($canon, $cur)) ? $canon : '';
+    if ($cur === '') return '';
+    if (license_host_is_local($cur)) {
+        $raw = strtolower(trim((string) ($_SERVER['HTTP_HOST'] ?? '')));
+        return (preg_match('/^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d{1,5})?$/', $raw) && license_host_is_local($raw)) ? $raw : $cur;
+    }
+    $canon = license_gate_canonical_host();
+    return ($canon !== '' && hash_equals($canon, $cur)) ? $canon : '';
+}
+
+/**
+ * 🆕 v3.0.666 — odpověď, když se z adresy požadavku dodavatel nevolá (license_gate_host = ''): kanonická adresa neznámá
+ *   (dodavatel žádnou nepotvrdil a APP_URL není → správce se musí jednou přihlásit, R3) / cizí adresa instalace (F1).
+ *   Brána pokladny i license_heartbeat.php (R2); stavový řádek zámku podle 'status' (license_pos_lock_status_line, pos.js).
+ */
+function license_gate_refusal(): array {
+    return license_gate_canonical_host() === ''
+        ? ['status' => 'host_unknown', 'message' => 'Hlavní adresa instalace zatím není ověřená — správce se musí jednou přihlásit do administrace na hlavní adrese.']
+        : ['status' => 'foreign_host', 'message' => 'Z této adresy se licence u dodavatele neověřuje — otevřete ji na hlavní adrese instalace, nebo ať licenci ověří administrátor.'];
 }
 
 /**
@@ -539,9 +588,10 @@ function license_pos_gate(array $opts = []): void {
     // 🐛 v3.0.660 (F1) — jiná než kanonická adresa → dodavatel se NEvolá; zámek ukáže stav z posledního ověření a radu
     //   otevřít pokladnu na hlavní adrese / přihlásit admina. Dřív otisk + install_url z cizí hlavičky Host (např.
     //   „domena:443") → 3 neshody otisku u dodavatele → licence zamčená na 90 dní, i po zaplacení.
+    //   🐛 v3.0.666 — lokální / LAN adresa projde (dev heartbeat, R3); neznámá kanonická adresa = vlastní rada (host_unknown)
     $gateHost = license_gate_host();
     if ($gateHost === '') {
-        license_pos_lock_page(license_recheck_snapshot(['status' => 'foreign_host'], null), $auto, $opts);
+        license_pos_lock_page(license_recheck_snapshot(license_gate_refusal(), null), $auto, $opts);
         exit;
     }
     // 🐛 v3.0.660 (F3/F4) — obsluha chyb pokladny (pos/index.php, admin/pos.php) dělá z každého varování 500 se surovým
