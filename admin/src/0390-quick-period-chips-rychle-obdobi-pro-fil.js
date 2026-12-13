@@ -515,7 +515,19 @@ async function renderFaktury(filters = {}, opts = {}) {
     ${pagControlHtml('fak', pg, 'faGoToPage', 'faLoadMore')}
   `;
   pagSetupInfinite('fak', pg, 'faLoadMore'); // 🆕 v3.0.219
+  faFitStats();
 }
+
+// 📱 v3.0.665 — částky v souhrnu se NEZALAMUJÍ: když se nevejdou, písmo se zmenší (až na 10 px)
+function faFitStats() {
+  document.querySelectorAll('.fa-stats .stat-value').forEach((el) => {
+    el.style.fontSize = '';
+    let fs = parseFloat(getComputedStyle(el).fontSize) || 16;
+    while (el.scrollWidth > el.clientWidth + 0.5 && fs > 10) { fs -= 0.5; el.style.setProperty('font-size', fs + 'px', 'important'); }
+  });
+}
+window.faFitStats = faFitStats;
+window.addEventListener('resize', () => { clearTimeout(window._faFitT); window._faFitT = setTimeout(faFitStats, 120); });
 window.faSetView = function(v) { localStorage.setItem('appek_fa_view', v === 'table' ? 'table' : 'cards'); renderFaktury((state._fakPag && state._fakPag.filters) || {}); };
 window.faLoadMore = function() { renderFaktury(state._fakPag.filters, { append: true }); };
 window.faGoToPage = function(p) { renderFaktury(state._fakPag.filters, { offset: p * (state._fakPag.limit || 50) }); };
