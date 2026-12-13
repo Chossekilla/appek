@@ -384,7 +384,7 @@ async function renderFaktury(filters = {}, opts = {}) {
 
     <div class="stat-grid fa-stats">
       <div class="stat-card">
-        <div class="stat-label">Celkem faktur</div>
+        <div class="stat-label"><span class="fa-lbl-long">Celkem faktur</span><span class="fa-lbl-short">Počet</span></div>
         <div class="stat-value">${data.souhrn.celkem}</div>
       </div>
       <div class="stat-card">
