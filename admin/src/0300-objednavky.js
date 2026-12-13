@@ -827,7 +827,7 @@ async function renderObjednavky(filters = {}, opts = {}) {
             })
           : '<div class="empty-state">Žádná objednávka neodpovídá filtru</div>'
       ) : `
-        <table class="table table-selectable">
+        <table class="table table-selectable doc-table">
           <thead>
             <tr>
               <th class="col-check"><input type="checkbox" id="obj-check-all" onchange="objSelectAll(this.checked)" title="Vybrat vše na stránce"></th>
@@ -836,7 +836,7 @@ async function renderObjednavky(filters = {}, opts = {}) {
               <th>Objednáno</th>
               <th>Dodání</th>
               <th>Stav</th>
-              <th class="num">Pol.</th>
+              <th class="num dt-opt dt-pol">Pol.</th>
               <th>Doklady</th>
               <th class="num">Částka s DPH</th>
               <th class="col-akce"></th>
@@ -848,15 +848,15 @@ async function renderObjednavky(filters = {}, opts = {}) {
                 <td class="col-check" onclick="event.stopPropagation();">
                   <input type="checkbox" ${isSel(o.id) ? 'checked' : ''} onchange="objToggleSelect(${o.id}, this.checked)" data-obj-check="${o.id}">
                 </td>
-                <td><strong>${esc(o.cislo)}</strong>${upravenoDot(o.pocet_zmen > 0)}${puvodBadge(o)}</td>
-                <td>
-                  <div>${esc(o.odberatel_nazev)}</div>
-                  ${o.misto_nazev ? `<div style="font-size:11px;color:var(--text-3);margin-top:2px">📍 ${esc(o.misto_nazev)}</div>` : ''}
+                <td class="dt-nowrap"><div class="dt-main">${esc(o.cislo)}${upravenoDot(o.pocet_zmen > 0)}</div>${puvodBadge(o) ? `<div class="dt-sub">${puvodBadge(o)}</div>` : ''}</td>
+                <td class="dt-odb">
+                  <div class="dt-name" title="${esc(o.odberatel_nazev || '')}">${esc(o.odberatel_nazev || '—')}</div>
+                  ${o.misto_nazev ? `<div class="dt-sub" title="${esc(o.misto_nazev)}">📍 ${esc(o.misto_nazev)}</div>` : ''}
                 </td>
-                <td>${o.datum_objednani ? fmtDate(o.datum_objednani) : '<span style="color:var(--text-3)">—</span>'}</td>
-                <td>${fmtDate(o.datum_dodani)}</td>
-                <td><span class="status ${o.stav}">${statusLabel(o.stav)}</span></td>
-                <td class="num">${o.pocet_polozek}</td>
+                <td class="dt-date">${o.datum_objednani ? fmtDate(o.datum_objednani) : '<span style="color:var(--text-3)">—</span>'}</td>
+                <td class="dt-date">${fmtDate(o.datum_dodani)}</td>
+                <td class="dt-nowrap"><span class="status ${o.stav}">${statusLabel(o.stav)}</span></td>
+                <td class="num dt-muted dt-opt dt-pol">${o.pocet_polozek}</td>
                 <td onclick="event.stopPropagation();">
                   <span class="doc-badges-row">
                     ${o.pocet_dl > 0
@@ -868,7 +868,7 @@ async function renderObjednavky(filters = {}, opts = {}) {
                   </span>
                 </td>
                 <td class="num"><strong>${fmtDocCelkem(o)}</strong></td>
-                <td onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
+                <td class="col-akce" onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
                   <span class="doc-badges-row" style="justify-content:flex-end">
                     <button class="doc-badge reorder reorder-icon" onclick="noOpakovatZeZdroje('obj', ${o.id})" title="Znovu objednat">🔁</button>
                   </span>

@@ -427,12 +427,12 @@ async function renderFaktury(filters = {}, opts = {}) {
         msg: 'Faktury se generují z dodacích listů. Vystav nejdřív DL z objednávky.',
         actions: `<button class="btn-primary btn-green" onclick="navigate('objednavky')" style="font-size:15px;padding:11px 22px">📋 Otevřít objednávky</button>`,
       }) : `
-        <table class="table table-selectable">
+        <table class="table table-selectable doc-table">
           <thead>
             <tr>
               <th class="col-check"><input type="checkbox" id="fa-check-all" onchange="faSelectAll(this.checked)" title="Vybrat vše"></th>
-              <th>Číslo</th><th>Odběratel / pobočka</th><th>Vystaveno</th><th>Splatnost</th>
-              <th>VS</th><th>Zdroj</th><th class="num">Pol.</th><th>Stav</th><th class="num">Částka</th><th class="col-akce"></th>
+              <th>Číslo / VS</th><th>Odběratel / pobočka</th><th>Vystaveno</th><th>Splatnost</th>
+              <th class="dt-opt">Objednávka</th><th class="num dt-opt dt-pol">Pol.</th><th>Stav</th><th class="num">Částka</th><th class="col-akce"></th>
             </tr>
           </thead>
           <tbody>
@@ -443,22 +443,24 @@ async function renderFaktury(filters = {}, opts = {}) {
                 <td class="col-check" onclick="event.stopPropagation();">
                   <input type="checkbox" ${sel ? 'checked' : ''} onchange="faToggleSelect(${f.id}, this.checked)" data-fa-check="${f.id}">
                 </td>
-                <td><strong${f.je_dobropis == 1 ? ' style="color:#DC2626"' : ''}>${esc(f.cislo)}</strong>${f.je_dobropis == 1 ? ' <span class="status zrusena" style="font-size:10px">↩️ Dobropis</span>' : ''}${upravenoDot(f.obsah_upraveno)}</td>
-                <td>
-                  <div>${esc(f.odberatel_nazev)}</div>
-                  ${f.pobocky_nazvy ? `<div style="font-size:11px;color:var(--text-3);margin-top:2px">📍 ${esc(f.pobocky_nazvy)}${f.pobocka_adresa ? ' — ' + esc(f.pobocka_adresa) : ''}</div>` : ''}
+                <td class="dt-nowrap">
+                  <div class="dt-main"${f.je_dobropis == 1 ? ' style="color:#DC2626"' : ''}>${esc(f.cislo)}${upravenoDot(f.obsah_upraveno)}</div>
+                  <div class="dt-sub">${f.je_dobropis == 1 ? '↩️ Dobropis' : (f.variabilni_symbol ? 'VS ' + esc(f.variabilni_symbol) : '&nbsp;')}</div>
                 </td>
-                <td>${fmtDate(f.datum_vystaveni)}</td>
-                <td>${fmtDate(f.datum_splatnosti)}</td>
-                <td>${esc(f.variabilni_symbol || '')}</td>
-                <td onclick="event.stopPropagation();">${zdrojFakturyBadge(f)}</td>
-                <td class="num">${f.pocet_polozek || 0}</td>
-                <td>${stavUhradyBadge(f.stav_uhrady)}</td>
+                <td class="dt-odb">
+                  <div class="dt-name" title="${esc(f.odberatel_nazev || '')}">${esc(f.odberatel_nazev || '—')}</div>
+                  ${f.pobocky_nazvy ? (() => { const m = f.pobocky_nazvy + (f.pobocka_adresa ? ' — ' + f.pobocka_adresa : ''); return `<div class="dt-sub" title="${esc(m)}">📍 ${esc(m)}</div>`; })() : ''}
+                </td>
+                <td class="dt-date">${fmtDate(f.datum_vystaveni)}</td>
+                <td class="dt-date${f.stav_uhrady === 'po_splatnosti' ? ' dt-late' : ''}">${fmtDate(f.datum_splatnosti)}</td>
+                <td class="dt-opt" onclick="event.stopPropagation();">${zdrojFakturyBadge(f, true)}</td>
+                <td class="num dt-muted dt-opt dt-pol">${f.pocet_polozek || 0}</td>
+                <td class="dt-nowrap">${stavUhradyBadge(f.stav_uhrady)}</td>
                 <td class="num"><strong>${fmtDocCelkem(f)}</strong></td>
-                <td onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
+                <td class="col-akce" onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
                   <span class="doc-badges-row" style="justify-content:flex-end">
-                    ${docBadge('dl', (f.pocet_dl > 0) ? (f.prvni_dl_objednavka_id ? `../api/dodaci_list.php?id=${f.prvni_dl_objednavka_id}` : `../api/dodaci_list.php?dl_id=${f.prvni_dl_id}`) : null, '📃 DL', { title: 'Otevřít dodací list (PDF)', disabledTitle: 'Faktura nemá navázaný DL' })}
                     ${docBadge('fa', `../api/faktura.php?id=${f.id}`, '💰 FA', { title: 'Otevřít fakturu (PDF)' })}
+                    <button type="button" class="doc-badge uctenka" onclick="tiskNaTermo('fa', ${f.id}, '${esc(f.cislo).replace(/'/g, '')}')" title="Vytisknout účtenku na termo-tiskárnu">🧾 Účtenka</button>
                   </span>
                 </td>
               </tr>
@@ -532,8 +534,16 @@ window.faSetView = function(v) { localStorage.setItem('appek_fa_view', v === 'ta
 window.faLoadMore = function() { renderFaktury(state._fakPag.filters, { append: true }); };
 window.faGoToPage = function(p) { renderFaktury(state._fakPag.filters, { offset: p * (state._fakPag.limit || 50) }); };
 
-function zdrojFakturyBadge(f) {
-  const wrap = (inner) => `<span class="doc-badges-row" style="justify-content:flex-start;flex-wrap:nowrap">${inner}</span>`;
+// 🆕 v3.0.668 — compact: v tabulce jen první číslo + „+N“ (celý seznam v title), čipy pod sebou
+function zdrojFakturyBadge(f, compact) {
+  const wrap = (inner) => compact
+    ? `<span class="dt-src">${inner}</span>`
+    : `<span class="doc-badges-row" style="justify-content:flex-start;flex-wrap:nowrap">${inner}</span>`;
+  const shortList = (txt) => {
+    if (!compact) return esc(txt);
+    const arr = txt.split(',').map((x) => x.trim()).filter(Boolean);
+    return esc(arr[0] || '') + (arr.length > 1 ? `<span class="dt-more">+${arr.length - 1}</span>` : '');
+  };
   if (parseInt(f.rucni) === 1) {
     return wrap(`<span title="Ručně vystavená faktura" class="doc-badge rucni">✏️ Ruční</span>`);
   }
@@ -543,14 +553,15 @@ function zdrojFakturyBadge(f) {
   const dlId = parseInt(f.prvni_dl_id) || 0;
   const parts = [];
   if (obj && objId) {
-    parts.push(`<a href="#" onclick="event.stopPropagation();openObjednavkaDetail(${objId});return false" title="Otevřít objednávku ${esc(obj)}" class="doc-badge obj">🛒 ${esc(obj)}</a>`);
+    parts.push(`<a href="#" onclick="event.stopPropagation();openObjednavkaDetail(${objId});return false" title="Otevřít objednávku ${esc(obj)}" class="doc-badge obj">🛒 ${shortList(obj)}</a>`);
   } else if (obj) {
-    parts.push(`<span class="doc-badge obj">🛒 ${esc(obj)}</span>`);
+    parts.push(`<span class="doc-badge obj" title="${esc(obj)}">🛒 ${shortList(obj)}</span>`);
   }
-  if (dl && dlId) {
-    parts.push(`<a href="#" onclick="event.stopPropagation();openDodaciListDetail(${dlId});return false" title="Otevřít detail dodacího listu ${esc(dl)}" class="doc-badge dl">📃 ${esc(dl)}</a>`);
+  if (compact) { /* v3.0.668 — v tabulce faktur jen objednávka, DL ne (user: „odeber 2x dl") */ }
+  else if (dl && dlId) {
+    parts.push(`<a href="#" onclick="event.stopPropagation();openDodaciListDetail(${dlId});return false" title="Otevřít detail dodacího listu ${esc(dl)}" class="doc-badge dl">📃 ${shortList(dl)}</a>`);
   } else if (dl) {
-    parts.push(`<span class="doc-badge dl">📃 ${esc(dl)}</span>`);
+    parts.push(`<span class="doc-badge dl" title="${esc(dl)}">📃 ${shortList(dl)}</span>`);
   }
   return parts.length
     ? wrap(parts.join(''))

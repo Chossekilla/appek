@@ -250,17 +250,16 @@ async function renderDodaciListy(filters = {}, opts = {}) {
     <!-- Desktop: tabulka -->
     <div class="card-block desktop-only-block wide-table-block">
       ${data.dodaci_listy.length === 0 ? '<div class="empty-state">Žádné dodací listy</div>' : `
-        <table class="table table-selectable">
+        <table class="table table-selectable doc-table">
           <thead>
             <tr>
               <th class="col-check"><input type="checkbox" id="dl-check-all" onchange="dlSelectAll(this.checked)" title="Vybrat vše"></th>
               <th>Číslo</th>
               <th>Objednávka</th>
-              <th>Odběratel</th>
-              <th>Pobočka</th>
+              <th>Odběratel / pobočka</th>
               <th>Vystaveno</th>
-              <th>Dodáno</th>
-              <th class="num">Položek</th>
+              <th class="dt-opt">Dodáno</th>
+              <th class="num dt-opt dt-pol">Položek</th>
               <th>Faktura</th>
               <th class="num">Částka</th>
               <th class="col-akce"></th>
@@ -274,27 +273,28 @@ async function renderDodaciListy(filters = {}, opts = {}) {
                 <td class="col-check" onclick="event.stopPropagation();">
                   <input type="checkbox" ${sel ? 'checked' : ''} onchange="dlToggleSelect(${d.id}, this.checked)" data-dl-check="${d.id}">
                 </td>
-                <td><strong>${esc(d.cislo)}</strong>${upravenoDot(d.obsah_upraveno)}</td>
+                <td class="dt-nowrap"><div class="dt-main">${esc(d.cislo)}${upravenoDot(d.obsah_upraveno)}</div></td>
                 <td onclick="event.stopPropagation();">
                   ${d.objednavka_id
                     ? `<a href="#" onclick="openObjednavkaDetail(${d.objednavka_id});return false" class="doc-badge obj">🛒 ${esc(d.objednavka_cislo)}</a>`
                     : `<span class="doc-badge rucni">✏️ Ruční</span>`}
                 </td>
-                <td>${esc(d.odberatel_nazev || '⚠️ smazaný odběratel')}</td>
-                <td style="color:var(--text-3);font-size:13px">${esc(d.misto_nazev || '—')}</td>
-                <td>${fmtDate(d.datum_vystaveni)}</td>
-                <td>${fmtDate(d.datum_dodani)}</td>
-                <td class="num">${d.pocet_polozek}</td>
+                <td class="dt-odb">
+                  <div class="dt-name" title="${esc(d.odberatel_nazev || '')}">${esc(d.odberatel_nazev || '⚠️ smazaný odběratel')}</div>
+                  ${d.misto_nazev ? `<div class="dt-sub" title="${esc(d.misto_nazev)}">📍 ${esc(d.misto_nazev)}</div>` : ''}
+                </td>
+                <td class="dt-date">${fmtDate(d.datum_vystaveni)}</td>
+                <td class="dt-date dt-opt">${fmtDate(d.datum_dodani)}</td>
+                <td class="num dt-muted dt-opt dt-pol">${d.pocet_polozek}</td>
                 <td onclick="event.stopPropagation();">
                   ${d.fakturovano && d.prvni_faktura_id
                     ? `<a href="#" onclick="openFakturaDetail(${d.prvni_faktura_id});return false" class="doc-badge fa">💰 ${esc(d.faktura_cisla || '')}</a>`
                     : '<span style="color:var(--danger-text);font-size:11px;font-weight:500">Nefakturováno</span>'}
                 </td>
                 <td class="num"><strong>${fmtDocCelkem(d)}</strong></td>
-                <td onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
+                <td class="col-akce" onclick="event.stopPropagation();" style="white-space:nowrap;text-align:right">
                   <span class="doc-badges-row" style="justify-content:flex-end">
                     ${docBadge('dl', dlPdfUrl(d), '📃 DL', { title: 'Otevřít DL (PDF)' })}
-                    ${docBadge('fa', (d.fakturovano && d.prvni_faktura_id) ? `../api/faktura.php?id=${d.prvni_faktura_id}` : null, '💰 FA', { title: 'Otevřít fakturu (PDF)', disabledTitle: 'Faktura zatím nevystavena' })}
                   </span>
                 </td>
               </tr>
