@@ -184,7 +184,8 @@ try {
         'tier' => $tier,
         'pkg'  => $packagesJson,
         'url'  => trim($d['install_url'] ?? '') ?: null,
-        'notes' => trim($d['notes'] ?? '') ?: null,
+        // 🔒 v3.0.659 (F1) — bez znaku ⚠ a řídicích znaků: text zákazníka nikdy nevypadá jako záznam systému
+        'notes' => shop_customer_note($d['notes'] ?? null),
         'total' => $total,
         // 🔒 v3.0.650 — měnu určuje server (prodáváme v CZK): z klienta šlo poslat např. HUF → GoPay by
         //   účtoval 12 990 HUF místo 12 990 Kč a callback kontroloval jen číslo částky.

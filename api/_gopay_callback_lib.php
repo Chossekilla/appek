@@ -119,7 +119,10 @@ function gopay_callback_handle(PDO $pdo, string $paymentId, array $status): arra
 
     // Ostatní stavy: id platby k NEvyřízené objednávce. 🔒 v3.0.654 — zaplacenou / vrácenou nepřepisovat: payment_id
     //   je platba, která ji zaplatila (podle něj Stripe ověření i webhook poznají „tutéž platbu" a jinou nahlásí).
-    $pdo->prepare("UPDATE vendor_shop_orders SET payment_id = :pid WHERE id = :id AND payment_status IN ('pending', 'failed', 'cancelled')")
+    //   🔒 v3.0.659 (NF1) — ani zrušenou, která už licenci má: payment_id je tam platba, která ji zaplatila. Kdyby ho přepsal
+    //   starší pokus (druhá záložka), jeho pozdější zaplacení by shop_fulfil_order vzal za opakované doručení a druhá platba zapadla.
+    $pdo->prepare("UPDATE vendor_shop_orders SET payment_id = :pid WHERE id = :id AND payment_status IN ('pending', 'failed', 'cancelled')"
+                . ' AND COALESCE(license_id, 0) = 0')
         ->execute(['pid' => $paymentId, 'id' => $order['id']]);
     if (in_array($state, ['CANCELED', 'TIMEOUTED'], true) && $before === 'pending') {
         $pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'cancelled' WHERE id = :id AND payment_status = 'pending'")

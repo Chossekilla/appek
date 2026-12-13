@@ -38,7 +38,7 @@ function vendor_renewal_skip_text(string $reason): string {
     };
 }
 
-/** Značka v poznámce objednávky, podle které vendor/shop.php ukáže „vyřešit platbu". */
+/** Čitelná značka v poznámce objednávky. 🔒 v3.0.659 — „vyřešit platbu" ve vendoru rozhoduje sloupec renewal_skipped. */
 const VENDOR_RENEWAL_SKIP_MARK = '⚠️ PRODLOUŽENÍ NEPROVEDENO';
 
 /** Kudy vrátit platbu — podle toho, kdo platbu potvrdil (brána) nebo jak se platilo. */
@@ -62,6 +62,9 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system', 
     if ($renewId <= 0) return null;
     if (!empty($order['license_id'])) return null;           // už prodlouženo (idempotence)
     $months = max(1, (int) ($order['rental_months'] ?? 1));
+    // 🔒 v3.0.659 (F1) — sloupec renewal_skipped (zapisuje se v transakci níže) → migrace PŘED BEGIN (DDL = implicitní commit)
+    if (!function_exists('shop_order_flags_ensure_cols')) require_once dirname(__DIR__) . '/api/_shop_pricing_lib.php';
+    shop_order_flags_ensure_cols($pdo);
 
     $skip = null;
     $claimed = false;
@@ -100,8 +103,9 @@ function vendor_apply_renewal(PDO $pdo, array $order, string $actor = 'system', 
                 ->execute(['lid' => $renewId, 'oid' => $order['id']] + $paidPar);
         } else {
             // v3.0.650 — trvalá stopa u objednávky (vendor ji vidí v seznamu i detailu, i když e-mail neodejde)
-            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, notes = CONCAT_WS(:sep, NULLIF(notes, ''), :mark)$paidSql WHERE id = :oid")
-                ->execute(['lid' => $renewId, 'oid' => $order['id'], 'sep' => "\n",
+            // 🔒 v3.0.659 (F1) — stav ve sloupci renewal_skipped (důvod); poznámka je jen čitelná kopie
+            $pdo->prepare("UPDATE vendor_shop_orders SET license_id = :lid, renewal_skipped = :skip, notes = CONCAT_WS(:sep, NULLIF(notes, ''), :mark)$paidSql WHERE id = :oid")
+                ->execute(['lid' => $renewId, 'skip' => $skip, 'oid' => $order['id'], 'sep' => "\n",
                            'mark' => VENDOR_RENEWAL_SKIP_MARK . ': ' . vendor_renewal_skip_text($skip) . '. Vyřešit platbu (vrátit).'] + $paidPar);
         }
         $pdo->commit();

@@ -17,6 +17,7 @@ require_once __DIR__ . '/../api/_shop_pricing_lib.php';   // v3.0.656 — značk
 $user = vendor_require_login();
 $pdo  = vendor_db();
 $currentPage = 'shop';
+shop_order_flags_ensure_cols($pdo);   // v3.0.659 (F1) — stavy plateb ve sloupcích (odznaky, box N2, ruční akce)
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') vendor_csrf_check();  // 🔐 CSRF
 // v3.0.650 — hláška z POST akce přežije přesměrování (dřív se po redirectu ztratila)
@@ -40,10 +41,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($action === 'mark_paid') {
             // 🔒 v3.0.656 — jen NEvyřízenou objednávku (dřív bezpodmínečně) + u platby, kterou brána potvrdila, ale vystavení
-            //   spadlo (poznámka „PLATBA PŘIJATA – LICENCE NEVYSTAVENA [id]"), i id té platby — viz shop_mark_paid_manual
-            $failedPid = shop_mark_paid_manual($pdo, $order);
-            if ($failedPid !== null) $order['payment_id'] = $failedPid;
-            vendor_audit($pdo, $user, 'shop_mark_paid', null, $order['order_no']);
+            //   spadlo (N2, sloupec fulfil_failed_payment_id), i id té platby — viz shop_mark_paid_manual
+            // 🔒 v3.0.659 (F2) — jinak payment_id = NULL: uložený pokus o platbu se zahodí, ať se pozdější platba k němu nahlásí
+            $attempt = (string) ($order['payment_id'] ?? '');
+            $order['payment_id'] = shop_mark_paid_manual($pdo, $order);
+            vendor_audit($pdo, $user, 'shop_mark_paid', null, $order['order_no']
+                         . ($attempt !== '' && $attempt !== (string) $order['payment_id'] ? " · pokus o platbu $attempt odpojen" : ''));
             $flash_ok = "Objednávka označena jako zaplacena. Můžeš teď vygenerovat licenci.";
             // 🆕 v3.0.597 — prodloužení z my.appek.cz zaplacené PŘEVODEM → prodluž stávající licenci hned
             if ((int) ($order['renew_license_id'] ?? 0) > 0) {
@@ -61,8 +64,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
         } elseif ($action === 'mark_cancelled') {
-            $pdo->prepare("UPDATE vendor_shop_orders SET payment_status = 'cancelled' WHERE id = :id")
-                ->execute(['id' => $orderId]);
+            // 🔒 v3.0.659 (F3) — jen čekající / neúspěšnou (dřív bez podmínky i zaplacenou s licencí) — viz shop_cancel_manual
+            shop_cancel_manual($pdo, $order);
             vendor_audit($pdo, $user, 'shop_cancel', null, $order['order_no']);
             $flash_ok = "Objednávka zrušena.";
         } elseif ($action === 'generate_license') {
@@ -147,8 +150,10 @@ if (in_array($filterStatus, ['pending', 'paid', 'failed', 'cancelled', 'refunded
     $params['s'] = $filterStatus;
 }
 if ($q !== '') {
-    $where[] = "(customer_name LIKE :q OR customer_email LIKE :q OR customer_company LIKE :q OR order_no LIKE :q)";
-    $params['q'] = "%$q%";
+    // 🐛 v3.0.659 — vendor_db() má EMULATE_PREPARES=false → opakovaný :q = „Invalid parameter number" (hledání padalo).
+    //   Unikátní placeholdery jako v api/ (v3.0.265).
+    $where[] = "(customer_name LIKE :q1 OR customer_email LIKE :q2 OR customer_company LIKE :q3 OR order_no LIKE :q4)";
+    $params += ['q1' => "%$q%", 'q2' => "%$q%", 'q3' => "%$q%", 'q4' => "%$q%"];
 }
 $sql = "SELECT * FROM vendor_shop_orders" . ($where ? " WHERE " . implode(' AND ', $where) : '') . " ORDER BY id DESC LIMIT 200";
 $stmt = $pdo->prepare($sql);
@@ -334,10 +339,17 @@ if ($detailId > 0) {
         </div>
       <?php endif; ?>
 
-      <?php if ($detail['notes']): ?>
+      <?php $nsplit = shop_notes_split($detail['notes'] ?? null); /* v3.0.659 (F1) — text zákazníka zvlášť od záznamů systému */ ?>
+      <?php if ($nsplit['customer'] !== ''): ?>
         <div style="margin-top:14px;padding:12px 16px;background:#fafafa;border-radius:10px">
-          <strong style="font-size:12px;text-transform:uppercase;color:#86868b">Poznámka</strong><br>
-          <?= nl2br(htmlspecialchars($detail['notes'])) ?>
+          <strong style="font-size:12px;text-transform:uppercase;color:#86868b">Poznámka zákazníka</strong><br>
+          <?= nl2br(htmlspecialchars($nsplit['customer'])) ?>
+        </div>
+      <?php endif; ?>
+      <?php if ($nsplit['system']): ?>
+        <div style="margin-top:10px;padding:12px 16px;background:#fafafa;border:1px solid #e5e5e7;border-radius:10px">
+          <strong style="font-size:12px;text-transform:uppercase;color:#86868b">Záznamy systému</strong><br>
+          <?= nl2br(htmlspecialchars(implode("\n", $nsplit['system']))) ?>
         </div>
       <?php endif; ?>
 
@@ -352,7 +364,7 @@ if ($detailId > 0) {
             <button type="submit" class="btn-master primary">✅ Označit jako zaplaceno</button>
           </form>
         <?php endif; ?>
-        <?php if ($detail['payment_status'] === 'pending'): ?>
+        <?php if (in_array($detail['payment_status'], ['pending', 'failed'], true)): /* v3.0.659 (F3) — jako shop_cancel_manual */ ?>
           <form method="POST" style="display:inline" onsubmit="return confirm(<?= htmlspecialchars(json_encode($n2open ? 'Platba k objednávce PŘIŠLA (licence se nevystavila). Opravdu zrušit? Platbu pak vrať v platební bráně.' : 'Zrušit objednávku?', JSON_UNESCAPED_UNICODE)) ?>)">
             <?php vendor_csrf_field(); ?>
             <input type="hidden" name="action" value="mark_cancelled">
@@ -432,10 +444,11 @@ if ($detailId > 0) {
             <?php endif; ?>
           </td>
           <td><span class="badge <?= htmlspecialchars($o['payment_status']) ?>"><?= htmlspecialchars($o['payment_status']) ?></span>
-            <?php if (str_contains((string) ($o['notes'] ?? ''), 'PRODLOUŽENÍ NEPROVEDENO')): /* v3.0.650 — viz vendor_apply_renewal */ ?>
+            <?php /* 🔒 v3.0.659 (F1) — odznaky jen ze sloupců, NE z poznámky (tu píše i zákazník) */ ?>
+            <?php if (shop_renewal_not_applied($o)): /* v3.0.650 — viz vendor_apply_renewal (sloupec renewal_skipped) */ ?>
               <br><span title="Zaplacené prodloužení se neprovedlo — vyřeš platbu (detail objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ vyřešit platbu</span>
             <?php endif; ?>
-            <?php if (str_contains((string) ($o['notes'] ?? ''), 'PLATBA K VYŘEŠENÍ')): /* v3.0.654 — viz shop_payment_problem */ ?>
+            <?php if (!empty($o['payment_problem_at'])): /* v3.0.654 — viz shop_payment_problem (sloupec payment_problem_at) */ ?>
               <br><span title="Přišla platba navíc nebo nesedí s objednávkou — zkontroluj ji, případně vrať (poznámka v detailu objednávky)" style="font-size:11px;color:#bf2026;font-weight:700;white-space:nowrap">⚠️ platba k vyřešení</span>
             <?php endif; ?>
             <?php if (shop_fulfil_failed_open($o)): /* v3.0.656 (N2) — viz shop_fulfil_failure */ ?>
