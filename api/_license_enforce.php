@@ -32,9 +32,8 @@ function license_install_fingerprint(): string {
 
     require_once __DIR__ . '/_license.php';
 
-    $host = strtolower($_SERVER['HTTP_HOST'] ?? gethostname() ?: 'unknown');
-    $host = preg_replace('/^www\./', '', $host);
-    $host = preg_replace('/[^a-z0-9\.\-:]/', '', $host);
+    // 🆕 v3.0.660 — normalizace hostu sdílená s bránou pokladny (license_host_norm); výsledek otisku beze změny
+    $host = license_host_norm((string) (($_SERVER['HTTP_HOST'] ?? gethostname()) ?: 'unknown'));
 
     $dbName = defined('DB_NAME') ? DB_NAME : 'no_db';
 
@@ -48,6 +47,16 @@ function license_install_fingerprint(): string {
     $hash = hash_hmac('sha256', $material, LICENSE_SALT);
     $cached = $hash;
     return $hash;
+}
+
+/**
+ * 🆕 v3.0.660 (F1) — host („název", „název:port", „[IPv6]:port") normalizovaný PŘESNĚ jako v otisku instalace:
+ *   malá písmena, bez „www.", jen znaky [a-z0-9.-:] — port zůstává („firma.cz:443" ≠ „firma.cz"). Sdílí ho otisk
+ *   (license_install_fingerprint) i brána pokladny (license_gate_host v _license_recheck.php), ať se nerozejdou.
+ */
+function license_host_norm(string $host): string {
+    $host = preg_replace('/^www\./', '', strtolower($host));
+    return (string) preg_replace('/[^a-z0-9\.\-:]/', '', (string) $host);
 }
 
 /**

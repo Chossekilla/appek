@@ -95,6 +95,13 @@ if ($action === 'ping') {
             $pdo->prepare("UPDATE stanice SET cmd = NULL WHERE token = :t")->execute([':t' => $token]); // one-shot
         }
     } catch (Throwable $e) { /* sloupce nemusí existovat na staré instalaci */ }
+    // 🆕 v3.0.660 — otevřená pokladna, kterou mezitím vypnula licence (vypršelá / odvolaná → placený balíček Restaurace
+    //   vypnutý): ping vracel 200 → zámek se ukázal až při další akci (otevřené účty, platba). Teď 402 + license_lock
+    //   (stejně jako admin_pos.php) → pos.js ověří licenci a do ≤ 40 s ukáže zámek. last_seen je zapsaný výš; čekající
+    //   jednorázový příkaz (reload) se doručí přednostně — reload pak zachytí brána pokladny (license_pos_gate).
+    if ($role === 'pos' && $cmd === null && function_exists('license_pos_lock') && ($posLock = license_pos_lock()) !== null) {
+        json_response(['error' => 'POS Kasa je vypnutá licencí APPEK.', 'license_lock' => $posLock], 402);
+    }
     json_response(['ok' => true, 'cmd' => $cmd, 'home' => $home]);
 }
 

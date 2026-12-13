@@ -1,6 +1,6 @@
 <?php
 /**
- * CLI test v3.0.652 + v3.0.655 + v3.0.657 (LOKÁLNĚ, nikdy na produkci):  php scripts/tests/test_lan_heartbeat_652.php
+ * CLI test v3.0.652 + v3.0.655 + v3.0.657 + v3.0.660 (LOKÁLNĚ, nikdy na produkci):  php scripts/tests/test_lan_heartbeat_652.php
  *
  * Heartbeat z lokální / LAN instalace — jen PLATNOST licence (dev:1, bez otisku). Ověřuje:
  *   A) klient (license_is_dev_host) a dodavatel (vendor_hb_url_host + vendor_hb_is_dev_host) poznají stejné
@@ -25,6 +25,12 @@
  *      110 s; pokus se zapíše i při nedostupném dodavateli; souběh = busy; nový klíč throttle obejde — N2);
  *      grace_from jen na lokální / LAN adrese (N1); admin_pos 402 + license_lock (expired / revoked / rental,
  *      výjimka Restaurace zdarma); texty zámkové stránky = pos.js (druhy ověřené i přes node), české uvozovky
+ *   G) v3.0.660 (nezávislá kontrola 3.0.657): F1 brána volá dodavatele jen z kanonické adresy (APP_URL, jinak ok_host —
+ *      host posledního přijatého heartbeatu) → cizí Host („domena:443", alias, localhost) nezvedne počítadlo neshod ani
+ *      nezamkne licenci (repro pod 3.0.657: 3× → zámek na 90 dní), po zaplacení odemkne kanonická adresa; otisk beze
+ *      změny; F2 tvrdý zámek 423 (i 'revoked') spouští ověření a odemčení (node + server); F3 chyba ověření = obecný
+ *      text + kód chyby (detail jen v logu); F4 bez curl_close; záznam pokusu PŘED voláním — brána bez zápisu
+ *      dodavatele nevolá (přihlášená cesta ano); ping stanice z pokladny vrací při zámku licence 402 + license_lock
  *
  * Vše proti SCRATCH DB s unikátními názvy (L10): appek_t652v_<pid> (dodavatel) a appek_t652c_<pid> (klient) —
  * struktura z lokálních DB, bez dat; lokální appek / appek_vendor se jen čtou (struktura). Plus dočasné kopie
@@ -380,7 +386,7 @@ $before = get_defined_constants(true)['user'] ?? [];
 require $src;
 $out = "<?php\n// dočasná kopie klienta (test_lan_heartbeat_652) — vygenerováno, smaže se na konci testu\n";
 foreach (array_diff_key(get_defined_constants(true)['user'] ?? [], $before) as $n => $v) {
-    if (in_array($n, ['APP_LICENSE_KEY', 'DB_NAME', 'APPEK_HEARTBEAT_DISABLED'], true)) continue;
+    if (in_array($n, ['APP_LICENSE_KEY', 'DB_NAME', 'APPEK_HEARTBEAT_DISABLED', 'APP_URL'], true)) continue;   // APP_URL řídí test (app_url.txt)
     $out .= 'define(' . var_export($n, true) . ', ' . var_export($v, true) . ");\n";
 }
 $out .= 'define(\'APP_LICENSE_KEY\', ' . var_export($key, true) . ");\ndefine('DB_NAME', " . var_export($db, true) . ");\n";
@@ -416,8 +422,11 @@ file_put_contents("$TMP/sess/sess_$SID", 'admin_id|i:1;admin_jmeno|s:4:"T652";ad
 $SIDPOS = bin2hex(random_bytes(16));   // pokladní účet (PIN, pos_only) — L2
 file_put_contents("$TMP/sess/sess_$SIDPOS", 'admin_id|i:2;admin_jmeno|s:4:"Kasa";admin_role|s:8:"prodavac";pos_only_user|i:1;');
 file_put_contents("$TMP/vendor_url.txt", $vhUrl);
+file_put_contents("$TMP/app_url.txt", '');   // v3.0.660 (F1) — kanonická adresa klienta (APP_URL z config.local.php); prázdné = nezadaná
 file_put_contents("$TMP/prepend.php", "<?php\ndefine('APPEK_VENDOR_HEARTBEAT_URL', trim((string) @file_get_contents("
-    . var_export("$TMP/vendor_url.txt", true) . ")));\n");
+    . var_export("$TMP/vendor_url.txt", true) . ")));\n"
+    . "\$__t659u = trim((string) @file_get_contents(" . var_export("$TMP/app_url.txt", true) . "));\n"
+    . "if (\$__t659u !== '') define('APP_URL', \$__t659u);\nunset(\$__t659u);\n");
 file_put_contents("$CL/api/_t652_probe.php", "<?php require __DIR__ . '/config.php'; header('Content-Type: application/json');\n"
     . "echo json_encode(['url' => defined('APPEK_VENDOR_HEARTBEAT_URL') ? APPEK_VENDOR_HEARTBEAT_URL : null, 'db' => defined('DB_NAME') ? DB_NAME : null,\n"
     . "  'off' => defined('APPEK_HEARTBEAT_DISABLED') || getenv('APPEK_HEARTBEAT_DISABLED') !== false]);\n");
@@ -433,8 +442,9 @@ $STATE = "$CL/api/.license-state.json";
 $ATT   = "$CL/api/.license-attempt.json";   // v3.0.657 — záznam posledního pokusu o ověření (throttle per instalace)
 function client_use(string $tag): void {
     global $CL;
-    foreach (['license_heartbeat.php', '_license_enforce.php'] as $f) {
+    foreach (['license_heartbeat.php', '_license_enforce.php', '_license_recheck.php'] as $f) {
         $src = git_file($tag, "api/$f");
+        if ($src === '' && $f === '_license_recheck.php') continue;   // ≤ 3.0.656: heartbeat celý v license_heartbeat.php
         if ($src === '') throw new RuntimeException("$tag: api/$f nenalezen");
         file_put_contents("$CL/api/$f", $src);
     }
@@ -726,6 +736,9 @@ $vcalled = function () use ($pdo, $LC): bool {
 };
 client_use('HEAD');
 file_put_contents("$TMP/vendor_url.txt", $vhUrl);
+// v3.0.660 (F1) — brána volá dodavatele jen z kanonické adresy → F testuje LAN kasu s APP_URL na její adrese
+//   (F6: pekarna-test.example je pak cizí adresa — zámek dál bez dodavatele); kanonickou adresu prověřuje G
+file_put_contents("$TMP/app_url.txt", 'http://192.168.1.95');
 @unlink("$CL/api/.pirate-flag");
 ok($GAP_M === 20 && $GAP_A === 110, "N2: throttle ověření per instalace — ručně $GAP_M s, automaticky $GAP_A s (časovač zamčené pokladny 120 s)");
 $grace30 = date('Y-m-d', strtotime('-30 days'));
@@ -987,6 +1000,288 @@ ok(str_contains($adminJs, 'placené balíčky jsou vypnuté, včetně POS Kasy, 
 $stale = trim((string) shell_exec('git -C ' . escapeshellarg($repo) . " grep --untracked -n -e 'core/POS jede' -e 'core a POS jedou' -e 'core a pokladna jedou'"
     . " -e 'POS) jede dál' -- api admin/src admin/admin.js admin/pos.js pos vendor 2>/dev/null"));
 ok($stale === '', 'žádné staré znění „core / POS jede dál“ (POS Kasa je placený balíček Restaurace): ' . $stale);
+
+// ═════ G) v3.0.660: nezávislá kontrola 3.0.657 — F1 / F2 / F3 / F4, záznam pokusu předem, ping stanice ═════
+section('G) v3.0.660: brána jen z kanonické adresy (F1), 423 se ověřuje (F2), obecná chyba (F3), bez curl_close (F4), záznam pokusu, ping');
+$PUB = 'pekarna-test.example';
+$FOREIGN = ["www.$PUB:443", "$PUB:8080", 'evil.example', 'localhost', '192.168.1.95', "$PUB."];
+$lineForeign = 'Z této adresy pokladna licenci u dodavatele neověřuje — otevřete ji na hlavní adrese instalace, nebo ať se přihlásí administrátor.';
+$lineRecFail = 'Licenci teď z pokladny nejde ověřit — zkuste to za chvíli, nebo ať se přihlásí administrátor.';
+$vreset = fn() => $vset(['install_fingerprint' => null, 'install_url' => null, 'last_seen_host' => null, 'mismatch_count' => 0,
+                         'lock_state' => 'active', 'lock_reason' => null, 'lock_until' => null]);
+$recNow = git_file('HEAD', 'api/_license_recheck.php');
+$enfNow = git_file('HEAD', 'api/_license_enforce.php');
+
+// ── G0 otisk instalace: sdílená normalizace (license_host_norm) dává STEJNÝ otisk jako 3.0.657
+$fpFn = function (string $src, string $name): string {
+    return str_replace(['function license_install_fingerprint(): string', "require_once __DIR__ . '/_license.php';",
+                        'static $cached = null;', 'if ($cached !== null) return $cached;'],
+                       ["function $name(): string", '', '$cached = null;', ''], fn_src($src, 'license_install_fingerprint(): string'));
+};
+$normSrc = fn_src($enfNow, 'license_host_norm(string $host): string');
+$fp657Src = $fpFn(git_file('v3.0.657', 'api/_license_enforce.php'), 't659_fp_657');
+$fpNowSrc = $fpFn($enfNow, 't659_fp_now');
+ok($normSrc !== '' && str_contains($fp657Src, 'function t659_fp_657') && str_contains($fpNowSrc, 'license_host_norm('),
+   'api/_license_enforce.php: license_host_norm a otisk (HEAD i 3.0.657) nalezeny');
+if (!function_exists('license_host_norm')) eval($normSrc);
+eval($fp657Src);
+eval($fpNowSrc);
+$same = true; $uniq = [];
+foreach (['pekarna-test.example', 'WWW.Pekarna-Test.Example:443', 'kasa', '192.168.1.95:8080', '[fd00::1]:8080', 'fir_ma.cz', 'ÚČET.cz', '', null] as $h) {
+    if ($h === null) unset($_SERVER['HTTP_HOST']); else $_SERVER['HTTP_HOST'] = $h;
+    $a = t659_fp_657();
+    $b = t659_fp_now();
+    $same = $same && $a === $b && strlen($a) === 64;
+    $uniq[$b] = true;
+}
+unset($_SERVER['HTTP_HOST']);
+ok($same && count($uniq) >= 8, 'F1: otisk instalace (HEAD přes license_host_norm) = 3.0.657 pro 9 hostů (www, port, IPv6, znaky mimo [a-z0-9.-:], prázdný, bez Host)');
+ok(license_host_norm('WWW.Firma.CZ:443') === 'firma.cz:443' && license_host_norm('[fd00::1]:8080') === 'fd00::1:8080'
+   && license_host_norm('fir_ma.cz') === 'firma.cz' && license_host_norm('firma.cz.') === 'firma.cz.',
+   'license_host_norm: malá písmena, bez „www.“, port zůstává, jen [a-z0-9.-:] (stejně jako dodavatel u install_host)');
+
+// ── G1 příprava + REPRO pod 3.0.657: brána bez přihlášení posílá otisk z hlavičky Host → 3× „domena:443“ = zámek na 90 dní
+file_put_contents("$TMP/app_url.txt", '');
+$vset(['license_key' => $Kc, 'status' => 'active', 'rental' => 0, 'expires_at' => null, 'free_package' => null]);
+$vreset();
+@unlink("$CL/api/.pirate-flag");
+st_write($S0);
+$r = hb($PUB);   // přihlášený admin na hlavní adrese → vazba otisku (jako D7)
+$row = lic($pdo, $LC['id']);
+$fpBound = (string) $row['install_fingerprint'];
+ok(($r['json']['status'] ?? '') === 'ok' && strlen($fpBound) === 64 && $row['last_seen_host'] === $PUB && (int) $row['mismatch_count'] === 0,
+   "příprava: licence u dodavatele vázaná na otisk hlavní adresy $PUB: " . $r['raw']);
+ok((st_read()['ok_host'] ?? '') === $PUB && st_signed(st_read()),
+   'F1: přijatý heartbeat z hlavní adresy zapsal ok_host (kanonický host brány, když chybí APP_URL): ' . json_encode(st_read()['ok_host'] ?? null));
+client_use('v3.0.657');
+$vset($V_RENT);
+$mc = [];
+for ($i = 0; $i < 3; $i++) {
+    st_write($S_RENT);
+    att_clear();
+    page('pos/', "$PUB:443");
+    $mc[] = (int) lic($pdo, $LC['id'])['mismatch_count'];
+}
+$row = lic($pdo, $LC['id']);
+ok($mc === [1, 2, 3] && $row['lock_state'] === 'locked' && strtotime((string) $row['lock_until']) > time() + 80 * 86400,
+   "REPRO 3.0.657 (F1): 3× GET /pos/ bez přihlášení s Host: $PUB:443 → neshody otisku " . json_encode($mc)
+   . " a licence u dodavatele zamčená do {$row['lock_until']}");
+client_use('HEAD');
+$vreset();   // úklid repra: zámek a počítadlo pryč, vazba otisku znovu z hlavní adresy
+$vset(['status' => 'active', 'rental' => 0, 'expires_at' => null]);
+@unlink("$CL/api/.pirate-flag");
+st_write($S0);
+$r = hb($PUB);
+ok(($r['json']['status'] ?? '') === 'ok' && (string) lic($pdo, $LC['id'])['install_fingerprint'] === $fpBound,
+   'úklid repra: vazba na stejný otisk hlavní adresy obnovená: ' . $r['raw']);
+
+// ── G2 F1 HEAD: kanonická adresa z APP_URL → cizí Host dodavatele nevolá (nic nepočítá, nic nezamyká, nic nezapisuje)
+file_put_contents("$TMP/app_url.txt", "https://$PUB");
+$vset($V_RENT);
+$quiet = true; $det = [];
+foreach (array_merge(array_fill(0, 5, "$PUB:443"), $FOREIGN) as $h) {
+    st_write($S_RENT);   // pronájem po grace: zamčeno na veřejné i LAN adrese (grace_from před 30 dny)
+    att_clear();
+    $vmark();
+    $p = page('pos/', $h);
+    $row = lic($pdo, $LC['id']);
+    $q = $p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineForeign && !$vcalled() && !file_exists($ATT)
+        && (int) $row['mismatch_count'] === 0 && $row['lock_state'] === 'active' && (string) $row['install_fingerprint'] === $fpBound;
+    if (!$q) $det[] = "$h → " . $pd($p) . " | neshody {$row['mismatch_count']}, zámek {$row['lock_state']}, dodavatel " . ($vcalled() ? 'volán' : 'ne');
+    $quiet = $quiet && $q;
+}
+ok($quiet, "F1: 5× /pos/ s Host $PUB:443 + " . implode(', ', $FOREIGN) . " (APP_URL https://$PUB) → zámek „unpaid“ s radou otevřít hlavní "
+   . 'adresu, dodavatel NEvolán, neshody 0, licence nezamčená, otisk beze změny, záznam pokusu nevznikl' . ($det ? ' | ' . implode(' | ', $det) : ''));
+st_write($S_RENT);
+att_clear();
+$vmark();
+$p = page('pos/', "WWW.$PUB");
+$row = lic($pdo, $LC['id']);
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $vcalled() && (int) $row['mismatch_count'] === 0 && $row['lock_state'] === 'active'
+   && (string) $row['install_fingerprint'] === $fpBound,
+   "F1: Host WWW.$PUB (po normalizaci = kanonický) → ověří u dodavatele s kanonickou adresou, otisk sedí (neshody 0): " . $pd($p));
+$vset(['status' => 'active', 'expires_at' => $paid]);   // zaplaceno (my.appek.cz / jiné zařízení)
+st_write($S_RENT);
+att_clear();
+$vmark();
+$p = page('pos/', $PUB);
+$row = lic($pdo, $LC['id']);
+ok($p['code'] === 302 && $vcalled() && (st_read()['valid_until'] ?? '') === $paid && (att_read()['status'] ?? '') === 'ok'
+   && (int) $row['mismatch_count'] === 0 && $row['lock_state'] === 'active' && (string) $row['install_fingerprint'] === $fpBound,
+   "F1: po zaplacení odemkne JEDEN reload na kanonické adrese $PUB (otisk sedí, neshody 0): " . $pd($p));
+
+// ── G3 F1 bez APP_URL: kanonický host = ok_host; bez něj brána nevolá; LAN ani pirátská odpověď veřejný ok_host nepřepíše
+file_put_contents("$TMP/app_url.txt", '');
+$vset($V_RENT);
+st_write($S_RENT);   // stav bez ok_host
+att_clear();
+$vmark();
+$p = page('pos/', $PUB);
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineForeign && !$vcalled() && !file_exists($ATT),
+   'F1: bez APP_URL a bez ok_host brána dodavatele nevolá ani z hlavní adresy (kanonická adresa neznámá): ' . $pd($p));
+st_write(['ok_host' => $PUB] + $S_RENT);
+att_clear();
+$vmark();
+$p = page('pos/', $PUB);
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $vcalled() && (int) lic($pdo, $LC['id'])['mismatch_count'] === 0 && (st_read()['ok_host'] ?? '') === $PUB,
+   "F1: ok_host = $PUB → brána ověří u dodavatele z hlavní adresy (bez neshody): " . $pd($p));
+att_clear();
+$vmark();
+$p = page('pos/', "$PUB:443");
+ok($p['code'] === 402 && $p['line'] === $lineForeign && !$vcalled(), "F1: ok_host = $PUB a Host $PUB:443 → cizí adresa, bez dodavatele: " . $pd($p));
+$vset(['status' => 'active', 'rental' => 0, 'expires_at' => null]);
+st_write(['ok_host' => $PUB] + $S0);
+$r = hb('192.168.1.95');
+$okLan = st_read()['ok_host'] ?? null;
+$r2 = hb('jina-domena.example');   // přihlášený admin z cizí domény → neshoda otisku (pirát)
+$okPir = st_read()['ok_host'] ?? null;
+$mcPir = (int) lic($pdo, $LC['id'])['mismatch_count'];
+ok(($r['json']['status'] ?? '') === 'ok' && $okLan === $PUB && ($r2['json']['status'] ?? '') === 'pirate' && $okPir === $PUB,
+   "ok_host: heartbeat z LAN ani pirátská odpověď (neshoda otisku) veřejný $PUB nepřepíše: " . $r['raw'] . ' | ' . $r2['raw']);
+ok($mcPir === 1, "přihlášená cesta (license_heartbeat.php) beze změny: hlavička Host z požadavku, neshodu u dodavatele počítá ($mcPir) — mimo rozsah F1");
+$vset(['mismatch_count' => 0]);
+@unlink("$CL/api/.pirate-flag");
+
+// ── G4 F2: tvrdý zámek 423 ('revoked') v adminu → ověření u dodavatele → odemčeno (3.0.657 výjimku uplatnila i na 423)
+$fnShould = preg_match('/function _licenseLockShouldRecheck\(status, data, path\) \{.*?\n\}\n/s', $adminJs, $m) ? $m[0] : '';
+$cond657 = preg_match('/if \((\(res\.status === 402 \|\| res\.status === 423\).*?)\) \{\s*try \{ window\._licenseLockRecheck\(res\.status\)/s',
+                      git_file('v3.0.657', 'admin/admin.js'), $m) ? $m[1] : '';
+ok($fnShould !== '' && $cond657 !== '' && str_contains($adminJs, 'if (_licenseLockShouldRecheck(res.status, data, path) && typeof window._licenseLockRecheck'),
+   'admin.js: _licenseLockShouldRecheck v api helperu (HEAD) a podmínka z 3.0.657 nalezeny');
+$f2 = [[423, ['license_lock' => 'revoked'], 'admin_pos.php?action=open_ucty'], [423, ['license_lock' => 'locked'], 'admin_produkty.php'],
+       [402, ['license_lock' => 'rental'], 'admin_produkty.php'], [402, ['license_lock' => 'expired'], 'admin_pos.php'],
+       [402, ['license_lock' => 'revoked'], 'admin_pos.php'], [402, ['error' => 'Vyžaduje balíček'], 'admin_x.php'],
+       [423, ['license_lock' => 'revoked'], 'license_heartbeat.php'], [500, ['license_lock' => 'rental'], 'admin_x.php']];
+if ($node !== '' && $fnShould !== '' && $cond657 !== '') {
+    file_put_contents("$TMP/f2.js", $fnShould . "\nfunction old657(res, data, path) { const window = { _licenseLockRecheck: function () {} }; return !!(" . $cond657 . "); }\n"
+        . "const c = JSON.parse(process.argv[2]);\n"
+        . "process.stdout.write(JSON.stringify({ now: c.map(x => _licenseLockShouldRecheck(x[0], x[1], x[2])), old: c.map(x => old657({ status: x[0] }, x[1], x[2])) }));\n");
+    $o = json_decode((string) shell_exec(escapeshellarg($node) . ' ' . escapeshellarg("$TMP/f2.js") . ' ' . escapeshellarg(json_encode($f2)) . ' 2>&1'), true);
+    ok(($o['now'] ?? null) === [true, true, true, false, false, false, false, false],
+       'F2 (node): ověření spouští 423 locked / revoked a 402 rental; 402 expired / revoked (jen POS Kasa), 402 bez markeru, license_heartbeat.php a jiné kódy ne: ' . json_encode($o['now'] ?? null));
+    ok(($o['old'] ?? null) === [false, true, true, false, false, false, false, false],
+       'REPRO 3.0.657 (F2, node): 423 + revoked ověření NEspustil (tvrdě odvolaný admin zamčený do dalšího dne): ' . json_encode($o['old'] ?? null));
+} else {
+    echo "  (node nenalezen — F2 přes node přeskočeno)\n";
+}
+$vset(['status' => 'active', 'rental' => 0, 'expires_at' => null, 'free_package' => null, 'mismatch_count' => 0, 'lock_state' => 'active', 'lock_until' => null]);
+st_write(['state' => 'revoked', 'reason' => 'revoked_used', 'hard' => 1] + $S0);
+$p = $pos($PUB);
+ok($p['code'] === 423 && ($p['json']['license_lock'] ?? '') === 'revoked',
+   'F2 výchozí stav: tvrdě odvolaná licence na veřejné adrese → require_admin 423 + license_lock revoked: ' . $p['raw']);
+$r = hb($PUB);   // = _licenseLockRecheck(423): dodavatel mezitím zámek zrušil
+ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['enforce_ok'] ?? null) === true && ($r['json']['full_lock'] ?? null) === false,
+   'F2: ověření po 423 → dodavatel potvrdil platnost → enforce_ok (admin se reloadem odemkne): ' . $r['raw']);
+$p = $pos($PUB);
+ok(!in_array($p['code'], [402, 423], true) && !array_key_exists('license_lock', $p['json']), "F2: po ověření admin endpoint zase odpovídá (HTTP {$p['code']})");
+
+// ── G5 F3: chyba při ověření (nedostupná DB) → obecný text + kód chyby; detail jen v logu serveru
+file_put_contents("$TMP/app_url.txt", "https://$PUB");
+$vset($V_RENT);
+$cfgOrig = (string) file_get_contents($CFG_CLIENT);
+$cfgBad = str_replace("define('DB_NAME', " . var_export($SCRC, true) . ')', "define('DB_NAME', 't659_neexistujici_db')", $cfgOrig, $nRep);
+ok($nRep === 1, 'F3 příprava: kopie klienta s nedostupnou DB (config se nečte ani netiskne, jen přepíše jméno scratch DB)');
+$logFrom = strlen((string) @file_get_contents("$TMP/php-errors.log"));
+file_put_contents($CFG_CLIENT, $cfgBad);
+st_write($S_RENT);
+att_clear();
+$p = page('pos/', $PUB);
+$rj = hb($PUB);
+client_use('v3.0.657');
+st_write($S_RENT);
+att_clear();
+$p657 = page('pos/', $PUB);
+client_use('HEAD');
+file_put_contents($CFG_CLIENT, $cfgOrig);
+$log = substr((string) @file_get_contents("$TMP/php-errors.log"), $logFrom);
+$rid = preg_match('/kód chyby ([0-9a-f]{8})\./u', $p['body'], $m) ? $m[1] : '';
+$leak = fn(string $s) => stripos($s, 'SQLSTATE') !== false || stripos($s, 'neexistujici') !== false || stripos($s, 'Unknown database') !== false
+    || str_contains($s, $CL) || str_contains($s, '_license_recheck');
+ok($p['code'] === 402 && $p['kind'] === 'error' && $rid !== '' && !$leak($p['body']),
+   'F3: zámek „Ověření licence selhalo“ s obecným textem a kódem chyby — bez textu výjimky, názvu DB a cest: ' . $pd($p) . " | kód $rid");
+ok($rid !== '' && str_contains($log, "[APPEK][$rid] license_heartbeat:") && stripos($log, 'neexistujici') !== false,
+   'F3: detail chyby (výjimka DB) je jen v error_log serveru pod stejným kódem');
+ok(!$leak($rj['raw']), "F3: přihlášený klient (JSON) taky bez textu výjimky (HTTP {$rj['code']}): " . substr($rj['raw'], 0, 300));
+ok($p657['kind'] === 'error' && $leak($p657['body']),
+   'REPRO 3.0.657 (F3): stejná chyba ukázala návštěvníkovi bez přihlášení surový text výjimky (SQLSTATE / název DB v těle stránky): ' . $pd($p657));
+
+// ── G6 F4 + záznam pokusu PŘED voláním dodavatele; nejde-li zapsat, brána dodavatele nevolá (přihlášená cesta ano)
+ok(!preg_match('/^\s*curl_close\s*\(/m', $recNow), 'F4: api/_license_recheck.php bez volání curl_close (od PHP 8.5 deprecated → obsluha chyb pokladny = 500)');
+ok(str_contains($recNow, 'E_DEPRECATED') && str_contains($recNow, 'restore_error_handler()') && str_contains($recNow, 'throw new ErrorException'),
+   'F3/F4: brána při ověření dočasně přebírá obsluhu chyb (deprecated jen do logu, ostatní → obecná chyba s kódem)');
+$fnRec = fn_src($recNow, 'license_recheck(bool $auto, ?array $ctx, ?string $gateHost = null): array');
+ok($fnRec !== '' && strpos($fnRec, "'status' => 'pending'") !== false
+   && strpos($fnRec, "'status' => 'pending'") < strpos($fnRec, '$res = license_heartbeat_run($ctx, $gateHost);'),
+   'záznam pokusu (pending) se zapisuje před voláním dodavatele');
+file_put_contents("$TMP/app_url.txt", "https://$PUB");
+$vset($V_RENT);
+st_write($S_RENT);
+att_set($GAP_M + 5);
+$attBefore = att_read();
+chmod($ATT, 0444);
+$vmark();
+$p = page('pos/', $PUB);
+$gateCalled = $vcalled();
+$vmark();
+$r = hb($PUB, null, null, true);   // přihlášený admin — záznam nejde zapsat, ověří i tak
+$adminCalled = $vcalled();
+$attAfter = att_read();
+chmod($ATT, 0600);
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineRecFail && !$gateCalled && $attAfter === $attBefore,
+   'záznam pokusu nejde zapsat (soubor jen pro čtení) → brána pokladny dodavatele NEvolá (fail-closed): ' . $pd($p));
+ok(($r['json']['status'] ?? '') === 'ok' && $adminCalled, 'přihlášený admin v téže situaci licenci u dodavatele ověří (beze změny): ' . $r['raw']);
+file_put_contents("$TMP/vendor_url.txt", $slowUrl);   // pomalý dodavatel (3 s) — stav záznamu uprostřed volání
+st_write($S_RENT);
+att_clear();
+$hp = curl_init("http://127.0.0.1:$CP2/pos/");
+curl_setopt_array($hp, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20, CURLOPT_HTTPHEADER => ["Host: $PUB"]]);
+$mh = curl_multi_init();
+curl_multi_add_handle($mh, $hp);
+$t0 = microtime(true);
+do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.05); } while (microtime(true) - $t0 < 0.8);
+$attMid = att_read();
+$pBusy = page('pos/', $PUB);   // druhá pokladna během volání
+do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.05); } while ($running > 0);
+curl_multi_close($mh);
+file_put_contents("$TMP/vendor_url.txt", $vhUrl);
+ok(($attMid['status'] ?? '') === 'pending' && $pBusy['code'] === 402
+   && $pBusy['line'] === 'Licence se právě ověřuje z jiného zařízení — výsledek za pár sekund.' && (att_read()['status'] ?? '') === 'ok',
+   'záznam pokusu je během volání dodavatele „pending“ (zapsaný předem), souběžná pokladna dostane „ověřuje se z jiného zařízení“, po doběhnutí „ok“: '
+   . json_encode($attMid) . ' | ' . $pd($pBusy));
+st_write($S_RENT);   // pomalý dodavatel vrátil license_status 'unknown' → zpět nezaplacený pronájem
+att_set(5, 'pending');   // předchozí pokus nedoběhl (pád / timeout) → throttle ho hlásí jako selhané ověření
+$p = page('pos/', $PUB);
+ok($p['code'] === 402 && (bool) preg_match('/^Zkoušeno v \d{2}:\d{2} — ověření selhalo\. Další ověření za \d+ s\.$/u', $p['line']),
+   'nedoběhnutý pokus (pending) → „Zkoušeno v HH:MM — ověření selhalo“ s odpočtem: ' . $pd($p));
+
+// ── G7 ping stanice z pokladny: licence vypnula POS Kasu → 402 + license_lock (pos.js do ≤ 40 s ukáže zámek); admin 200
+$CSRF = bin2hex(random_bytes(16));
+$SIDPG = bin2hex(random_bytes(16));
+file_put_contents("$TMP/sess/sess_$SIDPG", 'admin_id|i:2;admin_jmeno|s:4:"Kasa";admin_role|s:8:"prodavac";pos_only_user|i:1;_csrf_token|s:32:"' . $CSRF . '";');
+$SIDPGA = bin2hex(random_bytes(16));
+file_put_contents("$TMP/sess/sess_$SIDPGA", 'admin_id|i:1;admin_jmeno|s:4:"T652";admin_role|s:5:"admin";_csrf_token|s:32:"' . $CSRF . '";');
+$ping = fn(string $sid, string $role, string $tok) => http_json("http://127.0.0.1:$CP/api/admin_stanice.php?action=ping",
+    ['token' => $tok, 'role' => $role, 'nazev' => 'T659'], ['Host: 192.168.1.95', "Cookie: APPEKSID=$sid", "X-CSRF-Token: $CSRF"]);
+file_put_contents("$TMP/app_url.txt", 'http://192.168.1.95');
+$vset(['status' => 'expired', 'rental' => 0, 'expires_at' => $expired, 'free_package' => null]);
+st_write($S_YEAR);
+$tokP = 't659pos' . bin2hex(random_bytes(6));
+$g = $ping($SIDPG, 'pos', $tokP);
+$seen = (int) $srvC->query("SELECT COUNT(*) FROM `$SCRC`.stanice WHERE token = " . $srvC->quote($tokP) . ' AND last_seen IS NOT NULL')->fetchColumn();
+ok($g['code'] === 402 && ($g['json']['license_lock'] ?? '') === 'expired' && $seen === 1,
+   'ping pokladny (role pos) při vypršelé roční licenci → 402 + license_lock expired (dřív 200 → zámek až při další akci), last_seen zapsán: ' . $g['raw']);
+$g = $ping($SIDPGA, 'admin', 't659adm' . bin2hex(random_bytes(6)));
+ok($g['code'] === 200 && ($g['json']['ok'] ?? null) === true, 'ping adminu (role admin) dál 200: ' . $g['raw']);
+$srvC->prepare("UPDATE `$SCRC`.stanice SET cmd = 'reload' WHERE token = :t")->execute(['t' => $tokP]);
+$g1 = $ping($SIDPG, 'pos', $tokP);
+$g2 = $ping($SIDPG, 'pos', $tokP);
+ok($g1['code'] === 200 && ($g1['json']['cmd'] ?? '') === 'reload' && $g2['code'] === 402,
+   'čekající příkaz (reload) se pokladně doručí přednostně, další ping hlásí zámek: ' . $g1['raw'] . ' | ' . $g2['raw']);
+$vset(['status' => 'active', 'expires_at' => null]);
+st_write($S0);
+$g = $ping($SIDPG, 'pos', $tokP);
+ok($g['code'] === 200 && ($g['json']['ok'] ?? null) === true, 'platná licence → ping pokladny 200: ' . $g['raw']);
+file_put_contents("$TMP/app_url.txt", '');
 
 // ═════ chyby serverů ═════
 section('servery');

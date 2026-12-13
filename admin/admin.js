@@ -2557,6 +2557,18 @@ window.confirmDelete2x = async function(arg) {
 // 🔒 v3.0.228 — CSRF header helper pro raw fetch() volání mimo api() wrapper
 // (exporty=blob, importy/uploady=FormData → nejdou přes api(), který dělá res.json()).
 // Stejný zdroj tokenu jako api(). Pod CSRF strict módem MUSÍ raw POSTy token poslat.
+// 🐛 v3.0.660 (F2) — má odpověď API spustit ověření licence u dodavatele (_licenseLockRecheck)?
+//   Jen 402/423 s markerem license_lock (402 vrací i gating balíčků — to není zámek licence) a ne z license_heartbeat.php.
+//   Výjimka 402 + 'expired' / 'revoked' (admin_pos.php: licence vypnula jen POS Kasu = placený balíček, ne celou appku
+//   → bez ověření a overlaye pronájmu, jinak reload ve smyčce; vypršení hlásí banner balíčků). 423 (require_admin:
+//   tvrdý zámek, license_lock = 'locked' / 'revoked') ověření spouští VŽDY — v3.0.657 ho pro 'revoked' vynechala
+//   a tvrdě odvolaný admin zůstal zamčený až do dalšího denního heartbeatu i po odvolání zámku.
+function _licenseLockShouldRecheck(status, data, path) {
+  if ((status !== 402 && status !== 423) || !data || !data.license_lock) return false;
+  if (String(path).startsWith('license_heartbeat.php')) return false;
+  return !(status === 402 && (data.license_lock === 'expired' || data.license_lock === 'revoked'));
+}
+
 function csrfHeaders(extra = {}) {
   const t = (typeof state !== 'undefined' && state && state.csrfToken) || localStorage.getItem('appek_csrf_token') || '';
   return t ? { 'X-CSRF-Token': t, ...extra } : { ...extra };
@@ -2627,11 +2639,10 @@ async function api(path, opts = {}) {
     //   Vynuť ověření licence u dodavatele (throttle uvnitř) → po zaplacení / vyřešení se appka
     //   odemkne hned, ne až další den. Neblokuje (chyba se vyhodí normálně dál).
     //   Jen s markerem license_lock (402 vrací i gating balíčků — to není zámek licence).
-    // 🐛 v3.0.657 — 'expired' / 'revoked' (admin_pos.php: licence vypnula jen POS Kasu = placený balíček) NEjsou
+    // 🐛 v3.0.657 — 402 + 'expired' / 'revoked' (admin_pos.php: licence vypnula jen POS Kasu = placený balíček) NEjsou
     //   zámek celé appky → žádné ověření ani overlay pronájmu (jinak reload ve smyčce); vypršení hlásí banner balíčků.
-    if ((res.status === 402 || res.status === 423) && data && data.license_lock && typeof window._licenseLockRecheck === 'function'
-        && data.license_lock !== 'expired' && data.license_lock !== 'revoked'
-        && !String(path).startsWith('license_heartbeat.php')) {
+    // 🐛 v3.0.660 (F2) — výjimka jen pro 402; tvrdý zámek 423 (i 'revoked') se ověřuje vždy (_licenseLockShouldRecheck).
+    if (_licenseLockShouldRecheck(res.status, data, path) && typeof window._licenseLockRecheck === 'function') {
       try { window._licenseLockRecheck(res.status); } catch (e) {}
     }
     const err = new Error(data.error || 'Chyba serveru');
