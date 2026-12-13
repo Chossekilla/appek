@@ -1379,12 +1379,20 @@ async function triggerLicenseHeartbeatIfDue(force) {
     // Spusť real heartbeat
     const r = await api('license_heartbeat.php', { method: 'POST', body: '{}' });
     // 🐛 v3.0.655 (L2) — nedostupný dodavatel (offline) ≠ ověřeno: datum se neuloží → zkusí se při příštím načtení
-    //   🐛 v3.0.666 (R2) — ani když server dodavatele z této adresy nevolal (ne-admin na cizí / neověřené adrese)
+    //   🐛 v3.0.666 (R2) — ani když server dodavatele z této adresy nevolal (cizí / neověřená adresa; od 3.0.668 i plný admin)
     if (r && !['throttled', 'unreachable', 'foreign_host', 'host_unknown'].includes(r.status)) { try { localStorage.setItem(HB_KEY, today); } catch (e) {} }
     if (r && r.status === 'pirate') {
       renderPirateNagBanner(r);
     } else if (r && r.status === 'superseded') {
       renderKeySupersededBanner(r);
+    } else if (r && (r.status === 'foreign_host' || r.status === 'host_unknown')) {
+      // 🐛 v3.0.668 — z cizí adresy dodavatele nevolá ani plný admin (stejná brána) → nic nového se nedozvěděl: banner podle
+      //   uloženého stavu (jako „dnes už ověřeno"), ne odstranit — pirátský příznak z hlavní adresy by jinak na aliasu zmizel
+      try {
+        const p = await api('admin_pirate_status.php');
+        if (p && p.pirate_flag) renderPirateNagBanner(p);
+        else if (p && p.key_superseded) renderKeySupersededBanner(p);
+      } catch (e) { /* endpoint může chybět na starší instalaci — ignore */ }
     } else {
       // Pokud existoval banner z předchozího pirate flagu a teď je clean → odstraň
       const ex = document.getElementById('appek-pirate-nag');
@@ -1434,7 +1442,7 @@ function _licenseLockNote(r, manual) {
   if (!r || r.status === 'unreachable') return 'Nepodařilo se spojit s licenčním serverem (offline?) — platbu teď nejde ověřit. Zkontrolujte připojení k internetu a zkuste to znovu.';
   if (r.status === 'throttled') return r.message || 'Ověření proběhlo před chvílí — zkuste to za minutu.';
   if (r.status === 'disabled') return 'Ověřování licence je na této lokální instalaci vypnuté (APPEK_HEARTBEAT_DISABLED).';
-  // 🐛 v3.0.666 (R2) — ne-admin z cizí / neověřené adresy: server dodavatele nevolal → ne „nezaplaceno", ale rada z odpovědi
+  // 🐛 v3.0.666 (R2) — z cizí / neověřené adresy (od 3.0.668 i plný admin) server dodavatele nevolal → ne „nezaplaceno", ale rada z odpovědi
   if (r.status === 'foreign_host' || r.status === 'host_unknown') return r.message || 'Z této adresy se licence u dodavatele neověřuje.';
   if (r.status === 'superseded' || r.key_superseded) return 'Používáte starý licenční klíč — dodavatel vydal nový. Vložte ho níže.';
   return manual ? 'Platba zatím nebyla potvrzena (nezaplaceno). Pokud jste právě zaplatili, zkuste to za chvíli znovu.' : '';

@@ -1,6 +1,6 @@
 <?php
 /**
- * CLI test v3.0.652 + v3.0.655 + v3.0.657 + v3.0.660 + v3.0.666 (LOKÁLNĚ, nikdy na produkci):  php scripts/tests/test_lan_heartbeat_652.php
+ * CLI test v3.0.652 + v3.0.655 + v3.0.657 + v3.0.660 + v3.0.666 + v3.0.668 (LOKÁLNĚ, nikdy na produkci):  php scripts/tests/test_lan_heartbeat_652.php
  *
  * Heartbeat z lokální / LAN instalace — jen PLATNOST licence (dev:1, bez otisku). Ověřuje:
  *   A) klient (license_is_dev_host) a dodavatel (vendor_hb_url_host + vendor_hb_is_dev_host) poznají stejné
@@ -34,9 +34,14 @@
  *   H) v3.0.666 (nezávislá kontrola 3.0.660): R1 kanonický host = ok_host (vazba otisku u dodavatele), APP_URL jen
  *      záloha — APP_URL ≠ ok_host už nezamyká (repro pod 3.0.660: 3× → zámek); ok_host jen z heartbeatu s otiskem
  *      (ne z LAN); R2 license_heartbeat.php bez plného admina (pokladní PIN, vedoucí, účet admin přes PIN) z cizí
- *      adresy dodavatele nevolá (repro pod 3.0.660: 3× → zámek), plný admin beze změny; R3 lokální / LAN adresa
+ *      adresy dodavatele nevolá (repro pod 3.0.660: 3× → zámek), plný admin beze změny (→ I); R3 lokální / LAN adresa
  *      bránou projde jako dev heartbeat (bez otisku, po zaplacení odemkne), neznámá hlavní adresa = rada
  *      „správce se musí jednou přihlásit"; R4 APP_URL s diakritikou → punycode (idn_to_ascii; bez intl ok_host)
+ *   I) v3.0.668 (rozhodnutí uživatele „stejná brána"): plný admin z cizí adresy (alias, :443, www…:8080, tečka na
+ *      konci) — ručně i časovač zámku pokladny {"auto":1} — dodavatele nevolá: foreign_host s hlavní adresou, neshody 0
+ *      (repro pod 3.0.667: 3× → zámek na 90 dní); hlavní adresa (i „WWW.“) a LAN beze změny; neznámá kanonická adresa
+ *      → plný admin ověří jako dřív a zapíše ok_host, pak už brána; admin.js u foreign_host banner podle uloženého
+ *      stavu (node); stavový řádek foreign_host s hlavní adresou: zámková stránka = pos.js (node)
  *
  * Vše proti SCRATCH DB s unikátními názvy (L10): appek_t652v_<pid> (dodavatel) a appek_t652c_<pid> (klient) —
  * struktura z lokálních DB, bez dat; lokální appek / appek_vendor se jen čtou (struktura). Plus dočasné kopie
@@ -1017,7 +1022,10 @@ section('G) v3.0.660: brána jen z kanonické adresy (F1), 423 se ověřuje (F2)
 $PUB = 'pekarna-test.example';
 // v3.0.666 (R3) — localhost / 192.168.1.95 už cizí nejsou: lokální adresa bránou projde jako dev heartbeat (sekce H)
 $FOREIGN = ["www.$PUB:443", "$PUB:8080", 'evil.example', "$PUB."];
-$lineForeign = 'Z této adresy pokladna licenci u dodavatele neověřuje — otevřete ji na hlavní adrese instalace, nebo ať se přihlásí administrátor.';
+$lineForeignOld = 'Z této adresy pokladna licenci u dodavatele neověřuje — otevřete ji na hlavní adrese instalace, nebo ať se přihlásí administrátor.';   // 3.0.660–3.0.667 (repro)
+// 🐛 v3.0.668 — z cizí adresy neověří ani administrátor → rada jen „otevřete pokladnu na hlavní adrese (…)“ (main_host ze serveru)
+$lineForeignPfx = 'Z této adresy se licence u dodavatele neověřuje — otevřete pokladnu na hlavní adrese instalace';
+$lineForeign = fn(string $main): string => "$lineForeignPfx ($main).";
 $lineUnknown = 'Hlavní adresa instalace zatím není ověřená — správce se musí jednou přihlásit do administrace na hlavní adrese, pak se pokladna po zaplacení odemkne sama.';
 $lineRecFail = 'Licenci teď z pokladny nejde ověřit — zkuste to za chvíli, nebo ať se přihlásí administrátor.';
 $vreset = fn() => $vset(['install_fingerprint' => null, 'install_url' => null, 'last_seen_host' => null, 'mismatch_count' => 0,
@@ -1098,7 +1106,7 @@ foreach (array_merge(array_fill(0, 5, "$PUB:443"), $FOREIGN) as $h) {
     $vmark();
     $p = page('pos/', $h);
     $row = lic($pdo, $LC['id']);
-    $q = $p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineForeign && !$vcalled() && !file_exists($ATT)
+    $q = $p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineForeign($PUB) && !$vcalled() && !file_exists($ATT)
         && (int) $row['mismatch_count'] === 0 && $row['lock_state'] === 'active' && (string) $row['install_fingerprint'] === $fpBound;
     if (!$q) $det[] = "$h → " . $pd($p) . " | neshody {$row['mismatch_count']}, zámek {$row['lock_state']}, dodavatel " . ($vcalled() ? 'volán' : 'ne');
     $quiet = $quiet && $q;
@@ -1141,17 +1149,20 @@ ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $vcalled() && (int) lic($pdo
 att_clear();
 $vmark();
 $p = page('pos/', "$PUB:443");
-ok($p['code'] === 402 && $p['line'] === $lineForeign && !$vcalled(), "F1: ok_host = $PUB a Host $PUB:443 → cizí adresa, bez dodavatele: " . $pd($p));
+ok($p['code'] === 402 && $p['line'] === $lineForeign($PUB) && !$vcalled(), "F1: ok_host = $PUB a Host $PUB:443 → cizí adresa, bez dodavatele: " . $pd($p));
 $vset(['status' => 'active', 'rental' => 0, 'expires_at' => null]);
 st_write(['ok_host' => $PUB] + $S0);
 $r = hb('192.168.1.95');
 $okLan = st_read()['ok_host'] ?? null;
-$r2 = hb('jina-domena.example');   // přihlášený admin z cizí domény → neshoda otisku (pirát)
+// 🐛 v3.0.668 — s ok_host / APP_URL už plný admin z cizí domény dodavatele nevolá (sekce I); pirátskou odpověď z cizí adresy
+//   tak dostane jen při neznámé kanonické adrese (bez ok_host i APP_URL — bootstrap, jinak by ok_host nevznikl)
+st_write($S0);
+$r2 = hb('jina-domena.example');   // přihlášený admin z cizí domény při neznámé kanonické adrese → neshoda otisku (pirát)
 $okPir = st_read()['ok_host'] ?? null;
 $mcPir = (int) lic($pdo, $LC['id'])['mismatch_count'];
-ok(($r['json']['status'] ?? '') === 'ok' && $okLan === $PUB && ($r2['json']['status'] ?? '') === 'pirate' && $okPir === $PUB,
-   "ok_host: heartbeat z LAN ani pirátská odpověď (neshoda otisku) veřejný $PUB nepřepíše: " . $r['raw'] . ' | ' . $r2['raw']);
-ok($mcPir === 1, "PLNÝ admin (license_heartbeat.php) beze změny i v 3.0.666: hlavička Host z požadavku, neshodu u dodavatele počítá ($mcPir) — otázka politiky pro uživatele (ne-admin role a PIN: sekce H, R2)");
+ok(($r['json']['status'] ?? '') === 'ok' && $okLan === $PUB && ($r2['json']['status'] ?? '') === 'pirate' && $okPir === null,
+   "ok_host: heartbeat z LAN veřejný $PUB nepřepíše a pirátská odpověď (neshoda otisku) ok_host nezapíše: " . $r['raw'] . ' | ' . $r2['raw']);
+ok($mcPir === 1, "plný admin při neznámé kanonické adrese (bez ok_host i APP_URL) ověří jako dřív z hlavičky Host — bootstrap 3.0.668 ($mcPir neshoda; s ok_host / APP_URL brána, sekce I)");
 $vset(['mismatch_count' => 0]);
 @unlink("$CL/api/.pirate-flag");
 
@@ -1377,9 +1388,9 @@ ok($quiet, 'R2/R3: pokladní z LAN (192.168.1.95, „www.kasa“ → po normaliz
 st_write($S_RENT);
 $vmark();
 $r = hb('jina-domena.example');   // PLNÝ admin
-$mcAdm = $mcNow();   // pirátská odpověď dodavatele last_seen_at nemění → volání dokládá odpověď key_reuse + počítadlo neshod
-ok(($r['json']['status'] ?? '') === 'pirate' && ($r['json']['reason'] ?? '') === 'key_reuse' && $mcAdm === 1,
-   "R2: PLNÝ admin beze změny — z cizí adresy volá dodavatele s otiskem z hlavičky Host (key_reuse, neshoda $mcAdm) — otázka politiky pro uživatele: " . $r['raw']);
+// 🐛 v3.0.668 — rozhodnutí uživatele „stejná brána": i plný admin z cizí adresy bez dodavatele (3.0.666 tu dostal key_reuse + neshodu; sekce I)
+ok(($r['json']['status'] ?? '') === 'foreign_host' && ($r['json']['main_host'] ?? '') === $PUB && !$vcalled() && $mcNow() === 0,
+   "R2 → 3.0.668: i PLNÝ admin z cizí adresy dodavatele nevolá (foreign_host, main_host $PUB, neshody 0): " . $r['raw']);
 $vunlock();
 @unlink("$CL/api/.pirate-flag");
 file_put_contents("$TMP/app_url.txt", '');
@@ -1418,7 +1429,7 @@ st_write(['ok_host' => $KASA] + $S_RENT);
 att_clear();
 $vmark();
 $p = page('pos/', $PUB);
-ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineForeign && !$vcalled() && $mcNow() === 0 && $fpNow() === $fpKasa,
+ok($p['code'] === 402 && $p['kind'] === 'unpaid' && $p['line'] === $lineForeign($KASA) && !$vcalled() && $mcNow() === 0 && $fpNow() === $fpKasa,
    "R1: ok_host $KASA má přednost před APP_URL → z $PUB brána dodavatele nevolá (neshody 0, vazba beze změny): " . $pd($p));
 att_clear();
 $vmark();
@@ -1477,7 +1488,7 @@ att_clear();
 $vmark();
 $p660 = page('pos/', '192.168.1.95');
 client_use('HEAD');
-ok($p660['code'] === 402 && $p660['line'] === $lineForeign && !$vcalled(),
+ok($p660['code'] === 402 && $p660['line'] === $lineForeignOld && !$vcalled(),
    "REPRO 3.0.660 (R3): tablet na LAN při APP_URL https://$PUB → brána dodavatele nevolala (cizí adresa) — po zaplacení se pokladna z LAN sama neodemkla: " . $pd($p660));
 $vset(['status' => 'active', 'expires_at' => $paid]);
 st_write($S_RENT);
@@ -1514,7 +1525,7 @@ att_clear();
 $vmark();
 $p660 = page('pos/', $PUNY);
 client_use('HEAD');
-ok($p660['code'] === 402 && $p660['line'] === $lineForeign && !$vcalled(),
+ok($p660['code'] === 402 && $p660['line'] === $lineForeignOld && !$vcalled(),
    'REPRO 3.0.660 (R4): normalizace smazala diakritiku („kavrna-test.example“) → hlavička Host s punycode je „cizí“, brána nikdy neověřila: ' . $pd($p660));
 @unlink("$TMP/idn_stub.txt");
 st_write(['ok_host' => $PUNY] + $S_RENT);
@@ -1529,12 +1540,169 @@ ok($rebindPub(), "R4 úklid: vazba otisku znovu na $PUB");
 $jsA = git_file('HEAD', 'admin/pos.js');
 $jsP = git_file('HEAD', 'pos/pos.js');
 $adminJs = git_file('HEAD', 'admin/admin.js');
-ok(str_contains($recNow, $lineUnknown) && str_contains($recNow, $lineForeign) && str_contains($jsA, $lineUnknown) && str_contains($jsA, $lineForeign)
-   && str_contains($jsP, $lineUnknown) && str_contains($jsP, $lineForeign),
-   'stavové řádky foreign_host / host_unknown: zámková stránka (PHP) = overlay v admin/pos.js i pos/pos.js (doslovně)');
+ok(str_contains($recNow, $lineUnknown) && str_contains($recNow, $lineForeignPfx) && str_contains($jsA, $lineUnknown) && str_contains($jsA, $lineForeignPfx)
+   && str_contains($jsP, $lineUnknown) && str_contains($jsP, $lineForeignPfx),
+   'stavové řádky foreign_host / host_unknown: zámková stránka (PHP) = overlay v admin/pos.js i pos/pos.js (doslovně; foreign_host + hlavní adresa → I)');
 ok(str_contains($adminJs, "if (r.status === 'foreign_host' || r.status === 'host_unknown') return r.message")
    && str_contains($adminJs, "['throttled', 'unreachable', 'foreign_host', 'host_unknown'].includes(r.status)"),
    'admin.js: u foreign_host / host_unknown rada ze serveru (ne „Platba zatím nebyla potvrzena“) a neověřený den se nezapíše jako ověřený');
+
+// ═════ I) v3.0.668: rozhodnutí uživatele „stejná brána" — plný admin z cizí adresy dodavatele nevolá ═════
+section('I) v3.0.668: plný admin na cizí adrese bez dodavatele (stejná brána jako pokladna / PIN), hlavní a LAN adresa beze změny');
+$ALIASES = ['jina-domena.example', "$PUB:443", "www.$PUB:8080", "$PUB."];
+
+// ── I1 REPRO pod 3.0.667: pokladna, kterou má plný admin otevřenou na aliasu (zámek pronájmu, časovač 120 s → {"auto":1}),
+//    posílá otisk z hlavičky Host → 3 ověření = 3 neshody = licence zamčená na 90 dní (totéž zámek adminu: 402 → ověření po 60 s)
+file_put_contents("$TMP/app_url.txt", "https://$PUB");
+ok($rebindPub(), 'výchozí stav I: vazba otisku u dodavatele na hlavní adresu, bez zámku a neshod');
+$vset($V_RENT);
+client_use('v3.0.667');
+$mc = [];
+for ($i = 0; $i < 3; $i++) {
+    st_write(['ok_host' => $PUB] + $S_RENT);
+    hb('jina-domena.example', $SID, null, false, true);   // plný admin (heslo), tělo {"auto":1} = časovač zamčené pokladny
+    $mc[] = $mcNow();
+}
+$row = lic($pdo, $LC['id']);
+ok($mc === [1, 2, 3] && $row['lock_state'] === 'locked',
+   'REPRO 3.0.667: plný admin s pokladnou otevřenou na aliasu — 3 tiky časovače zámku ({"auto":1}) → neshody otisku ' . json_encode($mc)
+   . " a licence u dodavatele zamčená do {$row['lock_until']}");
+client_use('HEAD');
+ok($rebindPub(), 'úklid repra: zámek a počítadlo pryč, vazba otisku znovu na hlavní adresu');
+
+// ── I2 HEAD: plný admin z cizí adresy (ručně i časovač) → foreign_host s hlavní adresou, dodavatel NEvolán, neshody 0
+$vset($V_RENT);
+$quiet = true; $det = []; $n = 0;
+foreach ([["https://$PUB", []], ['', ['ok_host' => $PUB]]] as [$appUrl, $okSt]) {   // kanonický host z APP_URL / z ok_host (R1)
+    file_put_contents("$TMP/app_url.txt", $appUrl);
+    foreach ($ALIASES as $h) {
+        foreach ([false, true] as $auto) {
+            st_write($okSt + $S_RENT);
+            $vmark();
+            $r = hb($h, $SID, null, false, $auto);
+            $n++;
+            $q = $r['code'] === 200 && ($r['json']['status'] ?? '') === 'foreign_host' && ($r['json']['main_host'] ?? '') === $PUB
+                && ($r['json']['full_lock'] ?? null) === true && str_contains((string) ($r['json']['message'] ?? ''), "hlavní adresa instalace je $PUB")
+                && !$vcalled() && $mcNow() === 0 && !file_exists($ATT) && $fpNow() === $fpBound
+                && (st_read()['ok_host'] ?? null) === ($okSt['ok_host'] ?? null);
+            if (!$q) $det[] = ($appUrl !== '' ? 'APP_URL' : 'ok_host') . " | $h" . ($auto ? ' {auto}' : '') . " → {$r['raw']} | neshody " . $mcNow()
+                . ', dodavatel ' . ($vcalled() ? 'volán' : 'ne');
+            $quiet = $quiet && $q;
+        }
+    }
+}
+ok($quiet, "plný admin (heslo) z cizí adresy — $n ověření: " . implode(', ', $ALIASES) . ', ručně i časovač {"auto":1}, kanonický host z APP_URL i z ok_host '
+   . "→ HTTP 200 foreign_host se stavem zámku, main_host $PUB a radou, dodavatel NEvolán, neshody 0, záznam pokusu nevznikl, ok_host beze změny"
+   . ($det ? ' | ' . implode(' | ', $det) : ''));
+
+// ── I3 požadavek uživatele: pokladna otevřená adminem na aliasu — časovač zámku po 120 s ani po mnoha ticích nenasbírá neshodu
+file_put_contents("$TMP/app_url.txt", "https://$PUB");
+$seq = [];
+for ($i = 0; $i < 6; $i++) {
+    st_write($S_RENT);
+    $r = hb('jina-domena.example', $SID, null, false, true);   // záznam pokusu smazán = další tik po skončení throttlu (110 s)
+    $seq[] = ($r['json']['status'] ?? '?') . '/' . $mcNow();
+}
+$row = lic($pdo, $LC['id']);
+ok($seq === array_fill(0, 6, 'foreign_host/0') && $row['lock_state'] === 'active' && $fpNow() === $fpBound,
+   'požadavek uživatele: 6 tiků časovače zámku pokladny (plný admin na aliasu, {"auto":1}) → pokaždé foreign_host bez dodavatele, neshody 0, '
+   . 'licence nezamčená: ' . json_encode($seq));
+
+// ── I4 hlavní adresa beze změny: plný admin na kanonické adrese (i „WWW.“ velkými písmeny) ověří s otiskem, bez neshody
+foreach ([$PUB, 'WWW.' . strtoupper($PUB)] as $h) {
+    st_write($S_RENT);
+    $vmark();
+    $r = hb($h, $SID);
+    ok(($r['json']['status'] ?? '') === 'ok' && ($r['json']['dev'] ?? null) === false && $vcalled() && $mcNow() === 0 && $fpNow() === $fpBound
+       && ($r['json']['full_lock'] ?? null) === true,
+       "hlavní adresa beze změny: plný admin na $h (po normalizaci kanonický) → ověří u dodavatele s otiskem, neshody 0, pronájem dál nezaplacený: " . $r['raw']);
+}
+
+// ── I5 LAN adresa beze změny: plný admin z LAN → dev heartbeat bez otisku (nic nezamyká, vazba beze změny)
+$quiet = true; $det = [];
+foreach (['192.168.1.95', 'kasa.local:8080'] as $h) {
+    st_write($S_RENT);
+    $vmark();
+    $r = hb($h, $SID);
+    $row = lic($pdo, $LC['id']);
+    $q = ($r['json']['dev'] ?? null) === true && ($row['dev_last_seen_host'] ?? '') !== 't656-znacka'
+        && (string) $row['last_seen_at'] === '2000-01-01 00:00:00' && (int) $row['mismatch_count'] === 0 && (string) $row['install_fingerprint'] === $fpBound;
+    if (!$q) $det[] = "$h → {$r['raw']} | dev_last_seen_host {$row['dev_last_seen_host']}, last_seen_at {$row['last_seen_at']}, neshody {$row['mismatch_count']}";
+    $quiet = $quiet && $q;
+}
+ok($quiet, 'LAN adresa beze změny: plný admin z 192.168.1.95 / kasa.local:8080 → dev heartbeat bez otisku, neshody 0, vazba beze změny'
+   . ($det ? ' | ' . implode(' | ', $det) : ''));
+
+// ── I6 kanonická adresa neznámá (bez ok_host i APP_URL): plný admin ověří jako dřív (bootstrap) a zapíše ok_host; pak už brána
+file_put_contents("$TMP/app_url.txt", '');
+$vreset();   // dodavatel bez vazby otisku (nová instalace / po odemčení u dodavatele) — první přijatý heartbeat ji vytvoří
+$vset(['status' => 'active', 'rental' => 0, 'expires_at' => null]);
+@unlink("$CL/api/.pirate-flag");
+st_write($S0);   // bez ok_host
+$vmark();
+$r = hb($PUB, $SID);
+ok(($r['json']['status'] ?? '') === 'ok' && $vcalled() && $fpNow() === $fpBound && $mcNow() === 0 && (st_read()['ok_host'] ?? '') === $PUB,
+   "neznámá kanonická adresa: plný admin na $PUB ověří jako dřív (bootstrap) → dodavatel naváže otisk, zapíše se ok_host $PUB: " . $r['raw']);
+$vmark();
+$r = hb('jina-domena.example', $SID);
+ok(($r['json']['status'] ?? '') === 'foreign_host' && ($r['json']['main_host'] ?? '') === $PUB && !$vcalled() && $mcNow() === 0,
+   "po zápisu ok_host už platí brána: plný admin z jina-domena.example → foreign_host (main_host $PUB), dodavatel NEvolán: " . $r['raw']);
+
+// ── I7 admin.js: u foreign_host / host_unknown banner podle uloženého stavu (admin_pirate_status), neodstranit (node)
+$trigRe = '/async function triggerLicenseHeartbeatIfDue\(force\) \{.*?\n\}\n/s';
+$fnTrig = preg_match($trigRe, $adminJs, $m) ? $m[0] : '';
+$fnTrig667 = preg_match($trigRe, git_file('v3.0.667', 'admin/admin.js'), $m) ? $m[0] : '';
+ok($fnTrig !== '' && $fnTrig667 !== '', 'admin.js: triggerLicenseHeartbeatIfDue (HEAD i 3.0.667) nalezena');
+if ($node !== '' && $fnTrig !== '' && $fnTrig667 !== '') {
+    file_put_contents("$TMP/trig.js", "Date.prototype.toYMD = function () { return '2026-12-13'; };\n"
+        . "async function run(src, status) {\n"
+        . "  const store = {}, calls = []; let removed = false;\n"
+        . "  const localStorage = { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }, removeItem: k => { delete store[k]; } };\n"
+        . "  const document = { getElementById: id => id === 'appek-pirate-nag' ? { remove: () => { removed = true; } } : null };\n"
+        . "  const api = async (p) => { calls.push(p); return p.startsWith('license_heartbeat.php') ? { status } : { pirate_flag: true, reason: 'x', message: 'm' }; };\n"
+        . "  const renderPirateNagBanner = () => calls.push('banner'), renderKeySupersededBanner = () => calls.push('superseded');\n"
+        . "  const f = new Function('localStorage', 'document', 'api', 'renderPirateNagBanner', 'renderKeySupersededBanner', 'console',\n"
+        . "    src + '\\nreturn triggerLicenseHeartbeatIfDue;')(localStorage, document, api, renderPirateNagBanner, renderKeySupersededBanner, { warn: () => {} });\n"
+        . "  await f(false);\n"
+        . "  return { banner: calls.includes('banner'), removed, day: 'appek_heartbeat_last_date' in store };\n"
+        . "}\n"
+        . "(async () => { const src = JSON.parse(process.argv[2]), out = {};\n"
+        . "  for (const [k, s] of Object.entries(src)) { out[k] = {}; for (const st of ['foreign_host', 'host_unknown', 'ok']) out[k][st] = await run(s, st); }\n"
+        . "  process.stdout.write(JSON.stringify(out)); })();\n");
+    $o = json_decode((string) shell_exec(escapeshellarg($node) . ' ' . escapeshellarg("$TMP/trig.js") . ' '
+        . escapeshellarg(json_encode(['now' => $fnTrig, 'old' => $fnTrig667])) . ' 2>&1'), true);
+    $want = ['banner' => true, 'removed' => false, 'day' => false];
+    ok(($o['now']['foreign_host'] ?? null) === $want && ($o['now']['host_unknown'] ?? null) === $want
+       && ($o['now']['ok'] ?? null) === ['banner' => false, 'removed' => true, 'day' => true],
+       'admin.js (node): foreign_host / host_unknown → banner podle uloženého pirátského příznaku, neodstraní ho, den se nezapíše jako ověřený; '
+       . 'ok → banner pryč, den zapsán: ' . json_encode($o['now'] ?? null));
+    ok(($o['old']['foreign_host'] ?? null) === ['banner' => false, 'removed' => true, 'day' => false],
+       'REPRO 3.0.667 (node): u foreign_host pirátský banner ODSTRANIL — plnému adminovi na aliasu by od 3.0.668 zmizel: ' . json_encode($o['old']['foreign_host'] ?? null));
+} else {
+    echo "  (node nenalezen — chování admin.js přeskočeno)\n";
+}
+
+// ── I8 texty: stavový řádek foreign_host s hlavní adresou — zámková stránka (PHP) = pos.js (node); stará rada „…ať se přihlásí administrátor“ pryč
+$fnSt = preg_match('/function licenseLockStatus\(lic, manual\) \{.*?\n  \}\n/s', $bA, $m) ? $m[0] : '';
+$phpLine = fn_src($recNow, 'license_pos_lock_status_line(array $res): string');
+ok($fnSt !== '' && $phpLine !== '', 'pos.js: licenseLockStatus a api/_license_recheck.php: license_pos_lock_status_line nalezeny');
+if ($phpLine !== '') eval(str_replace('function license_pos_lock_status_line(', 'function t668_status_line(', $phpLine));
+$stCases = [['status' => 'foreign_host', 'main_host' => $PUB], ['status' => 'foreign_host', 'main_host' => 'kasa-test.example:8443'],
+            ['status' => 'foreign_host'], ['status' => 'host_unknown']];
+$phpLines = function_exists('t668_status_line') ? array_map('t668_status_line', $stCases) : [];
+ok($phpLines !== [] && $phpLines[0] === $lineForeign($PUB) && $phpLines[1] === $lineForeign('kasa-test.example:8443')
+   && $phpLines[2] === "$lineForeignPfx." && $phpLines[3] === $lineUnknown,
+   'zámková stránka (PHP): foreign_host = rada s hlavní adresou (bez ní jen rada), host_unknown beze změny: ' . json_encode($phpLines, JSON_UNESCAPED_UNICODE));
+if ($node !== '' && $fnSt !== '') {
+    file_put_contents("$TMP/stline.js", $fnSt . "\nconst c = JSON.parse(process.argv[2]);\nprocess.stdout.write(JSON.stringify(c.map(x => licenseLockStatus(x, true))));\n");
+    $jsLines = json_decode((string) shell_exec(escapeshellarg($node) . ' ' . escapeshellarg("$TMP/stline.js") . ' ' . escapeshellarg(json_encode($stCases)) . ' 2>&1'), true);
+    ok($jsLines === $phpLines, 'stavový řádek foreign_host / host_unknown: zámková stránka (PHP) = overlay pos.js (node; licenční blok obou pos.js je shodný): '
+       . json_encode($jsLines, JSON_UNESCAPED_UNICODE));
+}
+foreach (['api/_license_recheck.php' => $recNow, 'admin/pos.js' => $jsA, 'pos/pos.js' => $jsP] as $f => $src) {
+    ok(!str_contains($src, $lineForeignOld) && !str_contains($src, 'nebo ať licenci ověří administrátor'),
+       "$f: u cizí adresy už žádná rada „…nebo ať se přihlásí / ověří administrátor“ (z cizí adresy neověří ani administrátor)");
+}
 
 // ═════ chyby serverů ═════
 section('servery');
