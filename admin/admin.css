@@ -288,3 +288,12 @@ html.theme-dark .doc-badge.uctenka,html.dark .doc-badge.uctenka{background:#312e
 .fa-odeslano{display:inline-flex;align-items:center;gap:3px;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;background:#eef2ff;color:#3730a3;border:1px solid #c7d2fe;vertical-align:middle}
 html.theme-dark .fa-odeslano,html.dark .fa-odeslano{background:rgba(99,102,241,.18);color:#c7d2fe;border-color:rgba(129,140,248,.4)}
 .fa-card-stav .fa-odeslano{margin-left:0;margin-top:4px}
+/* v3.0.673 — kontrola rozlišení: tabulky jako karty (≤860px) — globální width:1% u posledního sloupce mačkal akční tlačítka na 12px */
+@media (max-width:860px){.table-selectable td:last-child,.table-selectable td.col-akce{width:auto}}
+/* 701–768px je vidět boční menu → spodní lišta by navigaci jen zdvojila */
+@media (min-width:701px) and (max-width:768px){html body .bottom-nav{display:none!important}}
+@media (max-width:360px){.fa-card-meta{gap:4px}}
+.vyrobek-card-cislo{overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.sur-tile-name{text-overflow:ellipsis}
+/* v3.0.673 — tablet (701–1100px): velké částky ve 3 statistických kartách vedle sebe dosedaly na okraj → písmo plynule podle šířky */
+@media (min-width:701px) and (max-width:1100px){.stat-grid:not(.stat-grid-dash):not(.stat-grid-2col) .stat-value{font-size:clamp(15px,2.2vw,20px)}}

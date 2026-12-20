@@ -23,6 +23,11 @@ const VIEWPORTS = [
   { name: '1280', opts: { viewport: { width: 1280, height: 800 } } },
   { name: 'iPhone430', opts: { ...devices['iPhone 14 Pro Max'] } },
   { name: 'iPhone390', opts: { ...devices['iPhone 13'] } },
+  // v3.0.673 — šířky, kde se našly chyby: 320 (malé Androidy/iPhone SE 1), 768 (iPad na výšku: boční menu i spodní lišta), 820 (iPad Air), 1024
+  { name: '320', opts: { viewport: { width: 320, height: 640 } } },
+  { name: '768', opts: { viewport: { width: 768, height: 1024 } } },
+  { name: '820', opts: { viewport: { width: 820, height: 1180 } } },
+  { name: '1024', opts: { viewport: { width: 1024, height: 768 } } },
 ].filter(v => !process.env.VP || process.env.VP.split(',').includes(v.name));
 
 function detector() {
