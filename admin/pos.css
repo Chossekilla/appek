@@ -3543,3 +3543,18 @@ html, body {
   .pos-app.pos-more-open .pos-payment-bar { row-gap: 6px !important; }
   .pos-app.pos-more-open .pos-payment-bar .pos-pay-btn:not([data-pay="hotove"]):not([data-pay="karta"]) { flex: 1 1 calc(50% - 3px) !important; min-height: 40px !important; height: 40px !important; }
 }
+
+/* v3.0.674 — kontrola rozlišení POS:
+   1) dlaždice produktu má pevnou výšku (řádky mřížky) → flex stlačil název a druhý řádek byl
+      rozříznutý napůl (768–1366px), v landscape mobilu i spodky písmen. Teď se zmenší obrázek
+      (object-fit), název (max 2 řádky, line-clamp) a cena zůstávají celé. */
+.pos-app .pos-products #pos-grid .pos-card>.pos-card-img,.pos-app .pos-products #pos-grid .pos-card>.pos-card-noimg{flex:1 1 auto!important;min-height:0!important}
+.pos-app .pos-products #pos-grid .pos-card>.pos-card-name{flex:0 0 auto!important;max-height:none!important;padding-bottom:1px!important}
+.pos-app .pos-products #pos-grid .pos-card>.pos-card-price{flex:0 0 auto!important}
+/* 2) do 900px nápis „APPEK POS“ vytlačoval záložky (Statistiky/Uzávěrka) pod ovládání zoomu —
+      prostřední pás se posouvá bez posuvníku, takže nebyly vidět. Ikona značky zůstává. */
+@media (max-width:900px){
+  .pos-app .pos-header .pos-brand-name{display:none!important}
+  .pos-app .pos-header-center{min-width:0!important}
+  .pos-app .pos-header-center .pos-tab-h{flex:0 1 auto!important;min-width:28px!important}
+}

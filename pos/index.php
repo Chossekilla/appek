@@ -132,6 +132,30 @@ $csrfToken  = csrf_token();
     .pos-header-center::-webkit-scrollbar { display: none; }
     .pos-header-center .pos-tab-h { flex: 0 0 auto; }
   }
+  /* v3.0.674 — kontrola rozlišení samostatné pokladny:
+     1) sloupec produktů byl `1fr` = min. šířka obsahu (lišta kategorií v řádku ~1000px) → na 1024–1440
+        vyjel košík (ceny, CELKEM, platby, FINISH) až o 400px za pravý okraj. minmax(0,1fr) ho nechá zúžit. */
+  .pos-main { grid-template-columns: minmax(0, 1fr) 460px; }
+  @media (max-width: 1100px) { .pos-main { grid-template-columns: minmax(0, 1fr) 420px; } }
+  @media (max-width: 900px)  { .pos-main { grid-template-columns: minmax(0, 1fr); } }
+  .pos-products { min-width: 0; }
+  /* 2) dlaždice produktu má pevnou výšku → flex stlačil název (2. řádek rozříznutý). Zmenší se obrázek. */
+  .pos-app .pos-products #pos-grid .pos-card > .pos-card-img,
+  .pos-app .pos-products #pos-grid .pos-card > .pos-card-noimg { flex: 1 1 auto !important; min-height: 0 !important; }
+  .pos-app .pos-products #pos-grid .pos-card > .pos-card-name { flex: 0 0 auto !important; max-height: none !important; padding-bottom: 1px !important; }
+  .pos-app .pos-products #pos-grid .pos-card > .pos-card-price { flex: 0 0 auto !important; }
+  /* 3) telefon: „APPEK POS“ vytlačil záložky (Statistiky) mimo pás; ikona značky zůstává */
+  @media (max-width: 700px) { .pos-app .pos-header .pos-brand-name { display: none !important; } }
+  /* 4) ≤900px (košík pod produkty, max 50vh): obsah košíku byl vyšší než panel → seznam položek
+        se smrskl na 0 a FINISH skončil POD okrajem obrazovky (stránka se neposouvá) = nešlo zaplatit.
+        Košík teď roluje, CELKEM + akce s FINISH jsou přilepené dole (jako v admin/pos.php). */
+  @media (max-width: 900px) {
+    .pos-app .pos-cart { overflow-y: auto !important; overscroll-behavior: contain; }
+    .pos-app .pos-cart > * { flex-shrink: 0; }
+    .pos-app .pos-cart > .pos-cart-list { flex: 0 0 auto !important; max-height: none !important; overflow: visible !important; }
+    .pos-app .pos-cart > .pos-actions { position: sticky; bottom: 0; z-index: 3; background: var(--pos-card, #fff); }
+    .pos-app .pos-cart > .pos-total-bar { position: sticky; bottom: 75px; z-index: 3; background: var(--pos-card, #fff); }
+  }
 </style>
 <?php
   // 📊 v3.0.286 — Google Analytics pro POS (vlastní measurement ID, odděleně od B2B)
