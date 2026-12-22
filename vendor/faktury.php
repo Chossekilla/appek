@@ -188,21 +188,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'send') {
         } catch (Throwable $e) { /* když PDF selže, pošleme aspoň odkaz níže */ }
         $link = (isset($_SERVER['HTTPS']) ? 'https' : 'http') . '://' . $_SERVER['HTTP_HOST'] . dirname($_SERVER['REQUEST_URI']) . '/faktury.php?view=' . $id;
         $hasPdf = !empty($attachments);
-        $intro = $hasPdf
-            ? 'zasíláme fakturu č. <strong>' . htmlspecialchars($inv['cislo']) . '</strong> na částku <strong>'
-                . number_format((float) $inv['celkem'], 2, ',', ' ') . ' ' . htmlspecialchars($inv['mena']) . '</strong>, splatnost '
-                . date('d.m.Y', strtotime($inv['datum_splatnosti'])) . '. <strong>PDF najdete v příloze.</strong>'
-            : 'zasíláme fakturu č. <strong>' . htmlspecialchars($inv['cislo']) . '</strong> na částku <strong>'
-                . number_format((float) $inv['celkem'], 2, ',', ' ') . ' ' . htmlspecialchars($inv['mena']) . '</strong>, splatnost '
-                . date('d.m.Y', strtotime($inv['datum_splatnosti'])) . '.';
+        // v3.0.675 — e-mail jen s tímto textem (user): nadpis „Faktura N“, oslovení, jedna věta.
+        // Bez řádku s účtem a patičky (IČO, DPH) — vše je v PDF. Částka JEN v těle, nikdy
+        // v předmětu ani v nadpisu.
+        $cislo  = (string) $inv['cislo'];
+        $castka = number_format((float) $inv['celkem'], 2, ',', ' ') . ' ' . $inv['mena'];
+        $splat  = date('d.m.Y', strtotime($inv['datum_splatnosti']));
+        $veta   = 'zasíláme fakturu č. ' . $cislo . ' na částku ' . $castka . ', splatnost ' . $splat . '.'
+                . ($hasPdf ? ' PDF najdete v příloze.' : '');
         $html = '<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto">'
-            . '<h2 style="color:#BA7517">Faktura ' . htmlspecialchars($inv['cislo']) . '</h2>'
-            . '<p>Dobrý den,<br>' . $intro . '</p>'
+            . '<h2 style="color:#BA7517">Faktura ' . htmlspecialchars($cislo) . '</h2>'
+            . '<p>Dobrý den,<br>' . htmlspecialchars($veta) . '</p>'
             . (!$hasPdf ? '<p><a href="' . htmlspecialchars($link) . '" style="display:inline-block;padding:12px 24px;background:#BA7517;color:#fff;text-decoration:none;border-radius:10px;font-weight:600">→ Otevřít fakturu</a></p>' : '')
-            . '<p style="color:#888;font-size:13px">Účet: ' . htmlspecialchars($biz['business_bank_account'] ?? '') . '</p>'
-            . '<hr style="border:none;border-top:1px solid #eee;margin:20px 0"><p style="color:#aaa;font-size:12px">' . htmlspecialchars($dodav) . ' · IČO ' . htmlspecialchars($biz['business_ico'] ?? '') . ' · Neplátce DPH</p></div>';
+            . '</div>';
+        // Textová verze zvlášť — automatický strip_tags slepil nadpis s oslovením („Faktura NDobrý den“).
+        $text = "Faktura $cislo\n\nDobrý den,\n$veta" . (!$hasPdf ? "\n\nOtevřít fakturu: $link" : '') . "\n";
         $err = null;
-        $ok = vendor_send_mail($inv['klient_email'], 'Faktura ' . $inv['cislo'] . ' — ' . $dodav, $html, null, null, $err, $attachments);
+        $ok = vendor_send_mail($inv['klient_email'], 'Faktura ' . $cislo . ' — ' . $dodav, $html, $text, null, $err, $attachments);
         header('Location: faktury.php?view=' . $id . ($ok ? '&ok=sent' : '&err=mail')); exit;
     }
     header('Location: faktury.php?view=' . $id . '&err=noemail'); exit;
